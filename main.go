@@ -46,8 +46,8 @@ const (
 	maxTextB64  = 2 << 20     // ~1.4 MB of plaintext
 	maxMetaB64  = 16 << 10
 	maxThumb    = 768 << 10
-	maxTTLDays  = 36500       // 100 years; prevents time.Duration overflow
-	maxSizeMB   = 1 << 30     // 1 PB; prevents int64 shift overflow
+	maxTTLDays  = 36500   // 100 years; prevents time.Duration overflow
+	maxSizeMB   = 1 << 30 // 1 PB; prevents int64 shift overflow
 )
 
 type Config struct {
@@ -987,6 +987,9 @@ func (a *App) uploadChunk(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, fmt.Sprintf("chunk %d must be %d bytes", idx, want))
 		return
 	}
+	// Server has no ReadTimeout (big bodies); bound a stalled chunk instead,
+	// allowing ~16 KB/s plus a minute.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(time.Minute + time.Duration(want/16384)*time.Second))
 	n, err := u.WriteChunk(idx, http.MaxBytesReader(w, r.Body, want), want)
 	if errors.Is(err, errUploadClosed) {
 		httpErr(w, 404, "upload not found")

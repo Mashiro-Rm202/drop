@@ -120,7 +120,7 @@ func TestClientIPTrust(t *testing.T) {
 	}
 }
 
-func TestGlobalAndPerIPRateLimit(t *testing.T) {
+func TestPerIPRateLimit(t *testing.T) {
 	a, _ := newTestApp(t)
 
 	// Per-IP limit kicks in after loginMaxFails.
@@ -133,21 +133,57 @@ func TestGlobalAndPerIPRateLimit(t *testing.T) {
 	if a.auth.LoginAllowed("198.51.100.1") {
 		t.Fatal("expected per-IP lockout")
 	}
-	// Another IP is still allowed until globalMaxFails.
+	// Failures spread over many IPs must not lock out anyone else (the owner).
+	for i := 0; i < 200; i++ {
+		a.auth.LoginFailed(fmt.Sprintf("203.0.113.%d", i))
+	}
 	if !a.auth.LoginAllowed("198.51.100.2") {
-		t.Fatal("expected other IP to be allowed before global limit")
+		t.Fatal("failures from other IPs locked out a fresh IP")
 	}
-	for i := loginMaxFails; i < globalMaxFails; i++ {
-		a.auth.LoginFailed(fmt.Sprintf("198.51.100.%d", i+10))
+	a.auth.LoginOK("198.51.100.1")
+	if !a.auth.LoginAllowed("198.51.100.1") {
+		t.Fatal("expected LoginOK to clear the IP's counter")
 	}
-	if a.auth.LoginAllowed("198.51.100.250") {
-		t.Fatal("expected global rate limit lockout")
+}
+
+// Abort (janitor, sign-out) must not wait for a slow client's in-flight chunk.
+func TestAbortDoesNotWaitForSlowChunk(t *testing.T) {
+	us := NewUploads(t.TempDir())
+	u, err := us.Create("sid1", "dev1", 128, 64, 0, func() int64 { return 1 << 30 })
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Successful login resets global counter.
-	a.auth.LoginOK("198.51.100.250")
-	if !a.auth.LoginAllowed("198.51.100.250") {
-		t.Fatal("expected LoginOK to clear global counter")
+	pr, pw := io.Pipe()
+	res := make(chan error, 1)
+	go func() {
+		_, err := u.WriteChunk(0, pr, 64)
+		res <- err
+	}()
+	pw.Write(make([]byte, 10)) // writer is now mid-chunk, holding the read lock
+
+	done := make(chan bool, 1)
+	go func() { done <- us.Abort(u.ID, "sid1") }()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("abort failed")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Abort blocked on an in-flight chunk")
 	}
+
+	pw.Write(make([]byte, 54))
+	pw.Close()
+	if err := <-res; err != errUploadClosed {
+		t.Fatalf("writer after abort: got %v, want errUploadClosed", err)
+	}
+	for i := 0; i < 100; i++ { // file is removed once the writer leaves
+		if _, err := os.Stat(u.path); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("upload file not removed after the writer finished")
 }
 
 func TestStoreIndexAndDeleteMany(t *testing.T) {
@@ -258,11 +294,11 @@ func TestHTTPFlowAndSecurityHeaders(t *testing.T) {
 	}
 	resp.Body.Close()
 	for k, want := range map[string]string{
-		"X-Content-Type-Options":       "nosniff",
-		"Referrer-Policy":              "no-referrer",
-		"X-Frame-Options":              "DENY",
-		"Cross-Origin-Opener-Policy":   "same-origin",
-		"Content-Security-Policy":      pageCSP,
+		"X-Content-Type-Options":     "nosniff",
+		"Referrer-Policy":            "no-referrer",
+		"X-Frame-Options":            "DENY",
+		"Cross-Origin-Opener-Policy": "same-origin",
+		"Content-Security-Policy":    pageCSP,
 	} {
 		if got := resp.Header.Get(k); got != want {
 			t.Errorf("header %s = %q, want %q", k, got, want)
@@ -334,7 +370,9 @@ func TestHTTPFlowAndSecurityHeaders(t *testing.T) {
 	if resp.StatusCode != 201 {
 		t.Fatalf("upload init status %d", resp.StatusCode)
 	}
-	var up struct{ ID string `json:"id"` }
+	var up struct {
+		ID string `json:"id"`
+	}
 	json.NewDecoder(resp.Body).Decode(&up)
 	resp.Body.Close()
 

@@ -196,10 +196,18 @@ func (us *Uploads) abortOne(id, sid string) bool {
 	delete(us.m, id)
 	us.mu.Unlock()
 
-	u.rw.Lock()
-	u.f.Close()
-	u.rw.Unlock()
-	os.Remove(u.path)
+	// Close the file once no chunk is being written. Don't wait for a slow
+	// client's in-flight chunk here: the janitor and sign-out call this.
+	release := func() {
+		u.f.Close()
+		u.rw.Unlock()
+		os.Remove(u.path)
+	}
+	if u.rw.TryLock() {
+		release()
+	} else {
+		go func() { u.rw.Lock(); release() }()
+	}
 	return true
 }
 

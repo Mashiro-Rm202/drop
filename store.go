@@ -13,8 +13,8 @@ import (
 // encrypted size lives inside Meta, which only clients can decrypt.
 type FileInfo struct {
 	Key   string `json:"key"`
-	Size  int64  `json:"size"`  // ciphertext bytes
-	Meta  string `json:"meta"`  // encrypted JSON: name, mime, size, chunking
+	Size  int64  `json:"size"` // ciphertext bytes
+	Meta  string `json:"meta"` // encrypted JSON: name, mime, size, chunking
 	Thumb bool   `json:"thumb,omitempty"`
 }
 

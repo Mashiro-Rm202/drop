@@ -1393,13 +1393,14 @@ function sessionRow(s, current) {
         isCur ? h('span', { class: 'tag', text: '本机' }) : null,
         h('span', { class: 'tag dim', text: s.kind === 'cli' ? '命令行' : '网页' })),
       h('div', { class: 'sess-sub', text: `${uaSummary(s.ua)} · ${s.ip || '未知 IP'} · ${ago(s.lastSeen)}活动` }));
-    btns.replaceChildren(
+    btns.replaceChildren(...[
       h('button', { class: 'small-btn', type: 'button', text: '改名', onclick: renderEdit }),
       isCur ? null : confirmBtn('退出', async () => {
         try { await api(`/api/sessions/${s.id}`, { method: 'DELETE' }); toast(`已让“${s.name}”退出`); }
         catch (e) { toast('操作失败：' + e.message); }
         loadSessions();
-      }, 'small-btn danger'));
+      }, 'small-btn danger'),
+    ].filter(Boolean)); // replaceChildren would render null as the text "null"
   }
 
   function renderEdit() {
