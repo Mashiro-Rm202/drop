@@ -1,0 +1,6 @@
+data/
+/drop
+/drop-*
+*.exe
+.DS_Store
+._*

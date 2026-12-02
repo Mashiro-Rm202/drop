@@ -1,0 +1,25 @@
+# Example deployment. Put an HTTPS reverse proxy (Caddy, nginx, Cloudflare
+# Tunnel ...) in front of 127.0.0.1:8080: browsers only allow the crypto APIs
+# and service worker Drop needs on HTTPS.
+#
+#   docker compose up -d --build
+#   docker exec drop /drop -init      # prints the password once; save it
+services:
+  drop:
+    build: ..
+    container_name: drop
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      DROP_FILE_TTL_DAYS: "30"   # 0 = keep files forever
+      DROP_TEXT_TTL_DAYS: "0"    # 0 = keep text forever
+      DROP_MAX_FILE_MB: "20480"  # max size per file
+      DROP_MIN_FREE_MB: "10240"  # refuse uploads below this much free disk
+      DROP_CHUNK_MB: "8"         # upload chunk size; keep < 100 behind Cloudflare
+    volumes:
+      - ./data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="robots" content="noindex, nofollow">
+<title>Drop</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icons/apple-180.png">
+<link rel="stylesheet" href="/app.css">
+<script src="/shared.js" defer></script>
+<script src="/app.js" defer></script>
+</head>
+<body>
+
+<section id="login" class="login" hidden>
+  <form id="loginForm" autocomplete="on">
+    <img src="/icon.svg" alt="" width="56" height="56">
+    <h1>Drop</h1>
+    <p class="dim">你自己的设备之间互传文字和文件</p>
+    <input type="text" name="username" value="drop" autocomplete="username" hidden>
+    <input id="password" type="password" name="password" placeholder="密码" autocomplete="current-password" required>
+    <button class="primary" type="submit">进入</button>
+    <p id="loginBusy" class="dim" hidden>正在本机计算密钥，需要一两秒…</p>
+    <p id="loginErr" class="err" role="alert"></p>
+  </form>
+</section>
+
+<div id="app" hidden>
+  <header>
+    <div class="brand"><img src="/icon.svg" alt="" width="24" height="24"><span>Drop</span><i id="status" class="dot" title="连接中"></i></div>
+    <button id="settingsBtn" class="ghost" type="button" aria-label="设置">设置</button>
+  </header>
+
+  <main id="list">
+    <button id="loadMore" class="load-more" type="button" hidden>加载更早的消息</button>
+    <div id="empty" class="empty" hidden>
+      <p>还没有消息</p>
+      <p class="dim">输入文字、粘贴截图，或把文件拖进来</p>
+    </div>
+    <div id="msgs"></div>
+    <div id="pending"></div>
+  </main>
+
+  <div id="shareBar" class="share-bar" role="alertdialog" hidden>
+    <span id="shareText"></span>
+    <div class="share-btns">
+      <button id="shareDrop" class="small-btn" type="button">丢弃</button>
+      <button id="shareSend" class="small-btn send-sm" type="button">发送</button>
+    </div>
+  </div>
+  <form id="composer" class="composer">
+    <button id="attach" class="icon-btn" type="button" aria-label="发送文件" title="发送文件">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
+    </button>
+    <input id="fileInput" type="file" multiple hidden>
+    <textarea id="input" rows="1" placeholder="输入文字，或粘贴 / 拖入文件" enterkeyhint="send"></textarea>
+    <button id="send" class="send" type="submit">发送</button>
+  </form>
+</div>
+
+<dialog id="settings">
+  <form method="dialog" class="dlg-head">
+    <h2>设置</h2>
+    <button class="ghost" value="close" aria-label="关闭">关闭</button>
+  </form>
+
+  <section>
+    <h3>本机名称</h3>
+    <p class="dim">显示在消息上方，用来区分是哪台设备发的。</p>
+    <div class="row">
+      <input id="deviceName" type="text" maxlength="32">
+      <button id="saveDevice" type="button">保存</button>
+    </div>
+  </section>
+
+  <section>
+    <h3>存储</h3>
+    <p id="stats" class="dim">读取中…</p>
+  </section>
+
+  <section>
+    <h3>已登录的设备</h3>
+    <p class="dim">在这里可以单独让某台设备退出。被退出的设备需要重新输入登录密码。</p>
+    <div id="sessions" class="sessions">读取中…</div>
+    <div class="danger-zone"><button id="revokeOthers" class="danger" type="button">退出其他所有设备</button></div>
+  </section>
+
+  <section>
+    <h3>端到端加密</h3>
+    <p class="dim">文字、文件名和文件内容都在设备上加密后才上传，服务器、Cloudflare 和云厂商只能看到乱码。密码只在你的设备上使用，服务器也不知道它，所以<b>忘记密码就无法找回数据</b>。</p>
+  </section>
+
+  <section>
+    <h3>修改密码</h3>
+    <p class="dim">修改后，除本机以外的所有设备都会退出，需要用新密码重新登录。已有的消息和文件不受影响。</p>
+    <form id="pwForm" class="pw-form" autocomplete="on">
+      <input type="text" name="username" value="drop" autocomplete="username" hidden>
+      <input id="pwCur" type="password" placeholder="当前密码" autocomplete="current-password" required>
+      <input id="pwNew" type="password" placeholder="新密码（至少 10 位）" autocomplete="new-password" required>
+      <input id="pwNew2" type="password" placeholder="再输一次新密码" autocomplete="new-password" required>
+      <button id="pwBtn" class="primary" type="submit">修改密码</button>
+      <p id="pwMsg" class="dim" role="status"></p>
+    </form>
+  </section>
+
+  <section>
+    <h3>命令行</h3>
+    <p class="dim">适合 Mac / Windows 终端和脚本。同样端到端加密，登录后会出现在上面的设备列表里。</p>
+    <pre id="cliHelp"></pre>
+  </section>
+
+  <section>
+    <h3>安装到手机</h3>
+    <p class="dim">安卓 Chrome：菜单 → “添加到主屏幕 / 安装应用”。装好后在任意 App 里点“分享”，就能选 Drop 直接发过来。</p>
+  </section>
+
+  <section class="danger-zone">
+    <button id="logout" type="button">退出本机登录</button>
+  </section>
+</dialog>
+
+<div id="dropOverlay" class="drop-overlay" hidden><div>松开即可发送</div></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
