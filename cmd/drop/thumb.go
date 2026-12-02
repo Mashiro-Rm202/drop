@@ -33,7 +33,7 @@ func makeThumb(src, mimeType string, size int64) (data []byte, w, h int, ok bool
 	}
 	defer f.Close()
 	cfg, _, err := image.DecodeConfig(f)
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > thumbMaxPixels {
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > thumbMaxPixels {
 		return nil, 0, 0, false
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {

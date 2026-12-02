@@ -4,6 +4,7 @@ const C = DropCrypto;
 
 // ---------- tiny DOM helpers ----------
 const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 function h(tag, attrs = {}, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -28,16 +29,17 @@ function guessDevice() {
   return '浏览器';
 }
 
+const MAX_TEXT_BYTES = 1400 << 10;
 const isTouch = matchMedia('(pointer: coarse)').matches;
 const S = {
   cfg: null,
   sid: null,
   device: '',
-  vault: null,
-  key: null,         // this device's AES key (non-extractable CryptoKey)
-  msgs: new Map(),   // id -> message (with .plain / .meta once decrypted)
-  nodes: new Map(),  // id -> element
-  thumbs: new Map(), // blob key -> object URL of the decrypted thumbnail
+  key: null,           // this device's AES key (non-extractable CryptoKey)
+  msgs: new Map(),     // id -> message (with .plain / .meta once decrypted)
+  nodes: new Map(),    // id -> element
+  thumbs: new Map(),   // blob key -> object URL of the decrypted thumbnail
+  thumbJobs: new Map(), // blob key -> in-flight Promise<string|null>
   newest: 0,
   oldest: Infinity,
   hasMore: false,
@@ -46,8 +48,66 @@ const S = {
   queue: [],
   uploading: false,
   unread: 0,
+  scrollUnread: 0,
   stick: true,
+  filterType: 'all',
+  searchQuery: '',
+  lbUrl: null,         // fallback blob URL opened in lightbox
 };
+
+// ---------- theme ----------
+const THEME_ORDER = ['auto', 'light', 'dark'];
+const THEME_LABELS = { auto: '主题：跟随系统', light: '主题：浅色', dark: '主题：深色' };
+
+function applyTheme(mode) {
+  const m = THEME_ORDER.includes(mode) ? mode : 'auto';
+  if (m === 'auto') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', m);
+  try { localStorage.setItem('drop.theme', m); } catch { /* ignore */ }
+  const btn = $('#themeToggle');
+  if (btn) btn.title = `${THEME_LABELS[m]}（点击切换）`;
+  for (const b of $$('#themeSeg button')) {
+    b.classList.toggle('active', b.dataset.themeOpt === m);
+  }
+}
+
+function currentTheme() {
+  try { return localStorage.getItem('drop.theme') || 'auto'; } catch { return 'auto'; }
+}
+
+applyTheme(currentTheme());
+
+$('#themeToggle').addEventListener('click', () => {
+  const cur = currentTheme();
+  const next = THEME_ORDER[(THEME_ORDER.indexOf(cur) + 1) % THEME_ORDER.length];
+  applyTheme(next);
+  toast(THEME_LABELS[next], 1300);
+});
+for (const b of $$('#themeSeg button')) {
+  b.addEventListener('click', () => applyTheme(b.dataset.themeOpt));
+}
+
+// ---------- password visibility toggles ----------
+for (const btn of $$('.pw-eye[data-pw-target]')) {
+  btn.addEventListener('click', () => {
+    const inp = $('#' + btn.dataset.pwTarget);
+    if (!inp) return;
+    const show = inp.type === 'password';
+    inp.type = show ? 'text' : 'password';
+    btn.classList.toggle('shown', show);
+    btn.setAttribute('aria-label', show ? '隐藏密码' : '显示密码');
+    inp.focus();
+  });
+}
+
+function resetPasswordFields(ids) {
+  for (const id of ids) {
+    const inp = $('#' + id);
+    if (inp) { inp.value = ''; inp.type = 'password'; }
+    const eye = $(`.pw-eye[data-pw-target="${id}"]`);
+    if (eye) eye.classList.remove('shown');
+  }
+}
 
 // ---------- formatting ----------
 const pad = n => String(n).padStart(2, '0');
@@ -113,6 +173,7 @@ const ERRORS = {
   'wrong password': '密码不对',
   'not enough disk space on the server': '服务器空间不足',
   'not initialised': '服务器还没有初始化账号',
+  'internal server error': '服务器内部错误，请稍后重试',
 };
 async function api(path, { method = 'GET', json } = {}) {
   const headers = { 'X-Drop': '1' };
@@ -134,7 +195,55 @@ async function api(path, { method = 'GET', json } = {}) {
   return data;
 }
 
-// ---------- screens ----------
+// ---------- cleanup & screens ----------
+function revokeThumbs() {
+  for (const url of S.thumbs.values()) URL.revokeObjectURL(url);
+  S.thumbs.clear();
+  S.thumbJobs.clear();
+}
+
+function closeLightbox() {
+  const dlg = $('#lightbox');
+  if (dlg.open) dlg.close();
+  $('#lbImg').removeAttribute('src');
+  if (S.lbUrl) { URL.revokeObjectURL(S.lbUrl); S.lbUrl = null; }
+}
+
+function clearSessionState() {
+  for (const p of S.queue) {
+    p.cancelled = true;
+    for (const x of p.xhrs) x.abort();
+    if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+  }
+  S.queue = [];
+  S.msgs.clear();
+  S.nodes.clear();
+  S.newest = 0;
+  S.oldest = Infinity;
+  S.hasMore = false;
+  S.lastDay = '';
+  S.unread = 0;
+  S.scrollUnread = 0;
+  S.filterType = 'all';
+  S.searchQuery = '';
+  document.title = 'Drop';
+  revokeThumbs();
+  closeLightbox();
+  if ($('#settings').open) $('#settings').close();
+  $('#msgs').replaceChildren();
+  $('#pending').replaceChildren();
+  $('#input').value = '';
+  autosize();
+  syncSendState();
+  $('#shareBar').hidden = true;
+  $('#filterBar').hidden = true;
+  $('#searchToggle').classList.remove('active');
+  $('#searchInput').value = '';
+  $('#searchClear').hidden = true;
+  $('#toBottom').hidden = true;
+  syncFilterPills();
+}
+
 function show(which) {
   for (const id of ['login', 'app']) $('#' + id).hidden = id !== which;
 }
@@ -143,6 +252,8 @@ function showLogin(note = '') {
   stopEvents();
   S.cfg = null;
   S.key = null;
+  S.sid = null;
+  clearSessionState();
   C.clearKey().catch(() => {}); // signed out: don't leave the key on this device
   show('login');
   $('#loginErr').textContent = note;
@@ -153,7 +264,7 @@ function showLogin(note = '') {
 // and a key-encryption key (kept here) that unwraps the data key.
 $('#loginForm').addEventListener('submit', async e => {
   e.preventDefault();
-  const btn = e.target.querySelector('button');
+  const btn = e.target.querySelector('button[type="submit"]');
   btn.disabled = true;
   $('#loginErr').textContent = '';
   $('#loginBusy').hidden = false;
@@ -171,7 +282,7 @@ $('#loginForm').addEventListener('submit', async e => {
       throw new Error('无法解开加密钥匙');
     }
     await C.saveKey(key, r.sid);
-    $('#password').value = '';
+    resetPasswordFields(['password']);
     await boot();
   } catch (err) {
     $('#loginErr').textContent = err.message;
@@ -208,8 +319,13 @@ async function boot() {
 async function prepare(m) {
   m.bad = false;
   try {
-    if (m.kind === 'text') m.plain = await C.openText(S.key, 'text', m.text);
-    else if (!m.meta) m.meta = JSON.parse(await C.openText(S.key, 'meta', m.file.meta));
+    if (m.kind === 'text') {
+      m.plain = await C.openText(S.key, 'text', m.text);
+    } else if (!m.meta) {
+      const meta = JSON.parse(await C.openText(S.key, 'meta', m.file.meta));
+      if (!C.validateMeta(meta, m.file.size)) throw new Error('bad meta');
+      m.meta = meta;
+    }
   } catch {
     m.bad = true;
   }
@@ -220,9 +336,18 @@ async function enterApp() {
   show('app');
   S.msgs.clear();
   S.nodes.clear();
+  revokeThumbs();
   S.newest = 0;
   S.oldest = Infinity;
-  const res = await api('/api/messages?limit=60');
+  let res;
+  try {
+    res = await api('/api/messages?limit=60');
+  } catch (e) {
+    if (e.status === 401) return;
+    toast('加载消息失败，正在重试…', 2500);
+    setTimeout(() => { if (S.key) enterApp(); }, 3000);
+    return;
+  }
   await Promise.all(res.messages.map(prepare));
   ingest(res.messages);
   S.hasMore = res.more;
@@ -236,17 +361,134 @@ async function enterApp() {
   if (!isTouch) $('#input').focus();
 }
 
+// ---------- search & filtering ----------
+const isFiltering = () => S.filterType !== 'all' || S.searchQuery.length > 0;
+
+function matchesFilter(m) {
+  if (S.filterType === 'text' && m.kind !== 'text') return false;
+  if (S.filterType === 'file' && m.kind !== 'file') return false;
+  if (S.filterType === 'pinned' && !m.pinned) return false;
+  if (S.searchQuery) {
+    const q = S.searchQuery;
+    const hay = m.kind === 'text'
+      ? (m.plain || '')
+      : `${(m.meta && m.meta.name) || ''} ${m.device || ''}`;
+    if (!hay.toLowerCase().includes(q) && !(m.device || '').toLowerCase().includes(q)) return false;
+  }
+  return true;
+}
+
+function syncFilterPills() {
+  for (const p of $$('.filter-pills .pill')) {
+    p.classList.toggle('active', p.dataset.filter === S.filterType);
+  }
+}
+
+function updateEmptyAndFilterUI(shownCount) {
+  const total = S.msgs.size;
+  const hasPending = $('#pending').children.length > 0;
+  $('#empty').hidden = total > 0 || hasPending;
+  $('#filterEmpty').hidden = !(isFiltering() && total > 0 && shownCount === 0);
+  $('#loadMore').hidden = !S.hasMore;
+  $('#filterCount').textContent = isFiltering() ? `已加载中匹配 ${shownCount} / ${total} 条` : '';
+}
+
+function applyFilter() {
+  let shown = 0;
+  const filtering = isFiltering();
+  for (const [id, m] of S.msgs) {
+    const n = S.nodes.get(id);
+    if (!n) continue;
+    const ok = !filtering || matchesFilter(m);
+    n.hidden = !ok;
+    if (ok) shown++;
+  }
+  syncDayVisibility();
+  updateEmptyAndFilterUI(shown);
+}
+
+function syncDayVisibility() {
+  let curDay = null;
+  let dayHasVisible = false;
+  for (const child of $('#msgs').children) {
+    if (child.classList.contains('day')) {
+      if (curDay) curDay.hidden = !dayHasVisible;
+      curDay = child;
+      dayHasVisible = false;
+    } else if (!child.hidden) {
+      dayHasVisible = true;
+    }
+  }
+  if (curDay) curDay.hidden = !dayHasVisible;
+}
+
+function toggleSearch(force) {
+  const bar = $('#filterBar');
+  const open = force !== undefined ? force : bar.hidden;
+  bar.hidden = !open;
+  $('#searchToggle').classList.toggle('active', open);
+  if (open) {
+    $('#searchInput').focus();
+    $('#searchInput').select();
+  } else {
+    S.searchQuery = '';
+    S.filterType = 'all';
+    $('#searchInput').value = '';
+    $('#searchClear').hidden = true;
+    syncFilterPills();
+    applyFilter();
+  }
+}
+
+$('#searchToggle').addEventListener('click', () => toggleSearch());
+$('#searchInput').addEventListener('input', e => {
+  const v = e.target.value.trim().toLowerCase();
+  S.searchQuery = v;
+  $('#searchClear').hidden = !e.target.value;
+  applyFilter();
+});
+$('#searchClear').addEventListener('click', () => {
+  $('#searchInput').value = '';
+  $('#searchClear').hidden = true;
+  S.searchQuery = '';
+  applyFilter();
+  $('#searchInput').focus();
+});
+for (const p of $$('.filter-pills .pill')) {
+  p.addEventListener('click', () => {
+    S.filterType = p.dataset.filter;
+    syncFilterPills();
+    applyFilter();
+  });
+}
+
+window.addEventListener('keydown', e => {
+  if ($('#app').hidden || $('#settings').open || $('#lightbox').open) return;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    toggleSearch(true);
+    return;
+  }
+  if (e.key === '/' && document.activeElement !== $('#input') && document.activeElement !== $('#searchInput')) {
+    e.preventDefault();
+    toggleSearch(true);
+    return;
+  }
+  if (e.key === 'Escape' && !$('#filterBar').hidden) {
+    toggleSearch(false);
+  }
+});
+
 // ---------- message rendering ----------
 function ingest(list) {
   for (const m of list) {
     S.msgs.set(m.id, m);
-    S.nodes.delete(m.id);
     if (m.id > S.newest) S.newest = m.id;
     if (m.id < S.oldest) S.oldest = m.id;
   }
 }
 
-const daySep = ms => h('div', { class: 'day', text: dayLabel(ms) });
+const daySep = ms => h('div', { class: 'day', 'data-day': dayKey(ms) }, h('span', { text: dayLabel(ms) }));
 
 function renderAll() {
   const ids = [...S.msgs.keys()].sort((a, b) => a - b);
@@ -262,33 +504,90 @@ function renderAll() {
   }
   S.lastDay = last;
   $('#msgs').replaceChildren(...out);
-  $('#empty').hidden = ids.length > 0 || $('#pending').children.length > 0;
-  $('#loadMore').hidden = !S.hasMore;
+  applyFilter();
 }
 
 // appendMsg adds a message newer than everything shown without re-laying out
 // the list (moving nodes would pause playing media).
-function appendMsg(m) {
+function appendMsg(m, animate = true) {
   const day = dayKey(m.created);
   if (day !== S.lastDay) { $('#msgs').append(daySep(m.created)); S.lastDay = day; }
   const n = msgNode(m);
+  if (animate) n.classList.add('fresh');
+  if (isFiltering() && !matchesFilter(m)) n.hidden = true;
   S.nodes.set(m.id, n);
   $('#msgs').append(n);
-  $('#empty').hidden = true;
+  syncDayVisibility();
+  updateEmptyAndFilterUI(countVisible());
+}
+
+// prependOlder inserts older history before existing nodes without moving
+// currently rendered media elements.
+function prependOlder(older) {
+  const container = $('#msgs');
+  const firstChild = container.firstElementChild;
+  const firstExistingDay = firstChild && firstChild.classList.contains('day') ? firstChild.dataset.day : '';
+  const frag = document.createDocumentFragment();
+  let last = '';
+  for (const m of older) {
+    if (S.nodes.has(m.id)) continue;
+    const day = dayKey(m.created);
+    if (day !== last) { frag.append(daySep(m.created)); last = day; }
+    const n = msgNode(m);
+    if (isFiltering() && !matchesFilter(m)) n.hidden = true;
+    S.nodes.set(m.id, n);
+    frag.append(n);
+  }
+  if (firstExistingDay && last === firstExistingDay) {
+    firstChild.remove();
+  }
+  container.prepend(frag);
+  if (!S.lastDay && last) S.lastDay = last;
+  syncDayVisibility();
+  updateEmptyAndFilterUI(countVisible());
+}
+
+function countVisible() {
+  let c = 0;
+  for (const n of S.nodes.values()) if (!n.hidden) c++;
+  return c;
 }
 
 function nearBottom() {
   const el = $('#list');
   return el.scrollHeight - el.scrollTop - el.clientHeight < 160;
 }
-function scrollToBottom() {
+
+function updateToBottomBtn() {
+  const el = $('#list');
+  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+  const showBtn = dist > 320;
+  $('#toBottom').hidden = !showBtn;
+  if (!showBtn) S.scrollUnread = 0;
+  const badge = $('#toBottomBadge');
+  badge.hidden = S.scrollUnread <= 0;
+  badge.textContent = S.scrollUnread > 99 ? '99+' : String(S.scrollUnread);
+}
+
+function scrollToBottom(smooth = false) {
   const el = $('#list');
   S.stick = true;
-  el.scrollTop = el.scrollHeight;
-  requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; });
+  S.scrollUnread = 0;
+  if (smooth) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  else el.scrollTop = el.scrollHeight;
+  requestAnimationFrame(() => {
+    if (!smooth) el.scrollTop = el.scrollHeight;
+    updateToBottomBtn();
+  });
 }
+
+$('#toBottom').addEventListener('click', () => scrollToBottom(true));
+
 // Media grows when it loads; stay pinned to the bottom if the reader was there.
-$('#list').addEventListener('scroll', () => { S.stick = nearBottom(); }, { passive: true });
+$('#list').addEventListener('scroll', () => {
+  S.stick = nearBottom();
+  updateToBottomBtn();
+}, { passive: true });
 $('#list').addEventListener('load', () => { if (S.stick) $('#list').scrollTop = $('#list').scrollHeight; }, true);
 $('#list').addEventListener('loadedmetadata', () => { if (S.stick) $('#list').scrollTop = $('#list').scrollHeight; }, true);
 
@@ -298,8 +597,13 @@ function addMsg(m, own = false) {
   const isNewest = m.id > S.newest;
   S.msgs.set(m.id, m);
   if (m.id < S.oldest) S.oldest = m.id;
-  if (isNewest) { S.newest = m.id; appendMsg(m); } else renderAll();
-  if (stick) scrollToBottom();
+  if (isNewest) { S.newest = m.id; appendMsg(m, true); } else renderAll();
+  if (stick) {
+    scrollToBottom();
+  } else {
+    S.scrollUnread++;
+    updateToBottomBtn();
+  }
   if (!own && document.hidden && m.from !== S.sid) {
     S.unread++;
     document.title = `(${S.unread}) Drop`;
@@ -313,15 +617,38 @@ function updateMsg(m) {
   S.msgs.set(m.id, m);
   const old = S.nodes.get(m.id);
   const n = msgNode(m);
+  if (isFiltering() && !matchesFilter(m)) n.hidden = true;
   S.nodes.set(m.id, n);
   if (old && old.isConnected) old.replaceWith(n);
+  syncDayVisibility();
+  updateEmptyAndFilterUI(countVisible());
 }
 
 function removeMsg(id) {
-  if (!S.msgs.has(id)) return;
+  const prev = S.msgs.get(id);
+  if (!prev) return;
+  if (prev.file && prev.file.key && S.thumbs.has(prev.file.key)) {
+    URL.revokeObjectURL(S.thumbs.get(prev.file.key));
+    S.thumbs.delete(prev.file.key);
+    S.thumbJobs.delete(prev.file.key);
+  }
   S.msgs.delete(id);
+  const n = S.nodes.get(id);
   S.nodes.delete(id);
-  renderAll();
+  if (n && n.isConnected) {
+    const before = n.previousElementSibling;
+    const after = n.nextElementSibling;
+    n.remove();
+    // Remove orphaned day separator without re-rendering other nodes (keeps media playing).
+    if (before && before.classList.contains('day') && (!after || after.classList.contains('day'))) {
+      before.remove();
+    }
+  }
+  // Recompute lastDay from the last remaining day header.
+  const days = $$('#msgs > .day');
+  S.lastDay = days.length ? days[days.length - 1].dataset.day : '';
+  syncDayVisibility();
+  updateEmptyAndFilterUI(countVisible());
 }
 
 function linkify(text) {
@@ -344,15 +671,37 @@ const swActive = () => !!(navigator.serviceWorker && navigator.serviceWorker.con
 const decURL = (m, dl) => `/dec/${m.id}${dl ? '?dl=1' : ''}`;
 const extOf = name => { const i = name.lastIndexOf('.'); return i > 0 && name.length - i <= 6 ? name.slice(i + 1) : 'FILE'; };
 
+function extClass(ext) {
+  const e = ext.toLowerCase();
+  if (e === 'pdf') return 'ext-pdf';
+  if (/^(zip|rar|7z|tar|gz|bz2|xz|tgz|zst)$/.test(e)) return 'ext-zip';
+  if (/^(mp4|mov|mkv|webm|avi|m4v|flv|wmv)$/.test(e)) return 'ext-vid';
+  if (/^(mp3|wav|flac|aac|ogg|m4a|opus|wma)$/.test(e)) return 'ext-aud';
+  if (/^(apk|ipa|dmg|exe|msi|deb|rpm|pkg|appimage)$/.test(e)) return 'ext-app';
+  if (/^(js|ts|jsx|tsx|py|go|rs|java|c|cpp|h|hpp|sh|json|yaml|yml|toml|xml|html|css|sql|md)$/.test(e)) return 'ext-code';
+  if (/^(doc|docx|xls|xlsx|ppt|pptx|txt|csv|rtf|pages|numbers|key)$/.test(e)) return 'ext-doc';
+  if (/^(jpg|jpeg|png|gif|webp|avif|heic|svg|bmp|ico|psd)$/.test(e)) return 'ext-img';
+  return '';
+}
+
 async function loadThumb(m, img) {
-  let url = S.thumbs.get(m.file.key);
+  const key = m.file.key;
+  let url = S.thumbs.get(key);
   if (!url) {
+    let job = S.thumbJobs.get(key);
+    if (!job) {
+      job = (async () => {
+        const r = await fetch(`/t/${key}`, { credentials: 'same-origin' });
+        if (!r.ok) throw new Error(r.status);
+        const pt = await C.open(S.key, 'thumb', new Uint8Array(await r.arrayBuffer()));
+        const u = URL.createObjectURL(new Blob([pt], { type: 'image/jpeg' }));
+        S.thumbs.set(key, u);
+        return u;
+      })().finally(() => S.thumbJobs.delete(key));
+      S.thumbJobs.set(key, job);
+    }
     try {
-      const r = await fetch(`/t/${m.file.key}`, { credentials: 'same-origin' });
-      if (!r.ok) throw new Error(r.status);
-      const pt = await C.open(S.key, 'thumb', new Uint8Array(await r.arrayBuffer()));
-      url = URL.createObjectURL(new Blob([pt], { type: 'image/jpeg' }));
-      S.thumbs.set(m.file.key, url);
+      url = await job;
     } catch {
       img.alt = '预览加载失败';
       return;
@@ -367,12 +716,25 @@ async function decryptBlob(m) {
   const { size, chunk: P, n, nonce, mime } = m.meta;
   const base = C.b64d(nonce);
   const parts = [];
+  let fullBuf = null;
   for (let i = 0; i < n; i++) {
     const pl = Math.min(P, size - i * P);
     const cs = i * (P + 16);
-    const r = await fetch(`/f/${m.file.key}/x`, { credentials: 'same-origin', headers: { Range: `bytes=${cs}-${cs + pl + 15}` } });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    parts.push(await C.decChunk(S.key, base, i, n, new Uint8Array(await r.arrayBuffer())));
+    let ct;
+    if (fullBuf) {
+      ct = fullBuf.subarray(cs, cs + pl + 16);
+    } else {
+      const r = await fetch(`/f/${m.file.key}/x`, { credentials: 'same-origin', headers: { Range: `bytes=${cs}-${cs + pl + 15}` } });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const buf = new Uint8Array(await r.arrayBuffer());
+      if (r.status === 200) {
+        fullBuf = buf;
+        ct = fullBuf.subarray(cs, cs + pl + 16);
+      } else {
+        ct = buf;
+      }
+    }
+    parts.push(await C.decChunk(S.key, base, i, n, ct));
   }
   return new Blob(parts, { type: C.INLINE.has(mime) ? mime : 'application/octet-stream' });
 }
@@ -398,22 +760,84 @@ function onFileClick(e, m) {
   fallbackDownload(m);
 }
 
+// ---------- in-app image lightbox ----------
+async function openLightbox(m) {
+  const dlg = $('#lightbox');
+  const img = $('#lbImg');
+  const loading = $('#lbLoading');
+  const name = C.cleanName(m.meta.name);
+  if (S.lbUrl) { URL.revokeObjectURL(S.lbUrl); S.lbUrl = null; }
+  $('#lbTitle').textContent = name;
+  $('#lbMeta').textContent = `${fmtSize(m.meta.size)}${m.meta.w && m.meta.h ? ` · ${m.meta.w}×${m.meta.h}` : ''}`;
+  const openBtn = $('#lbOpen');
+  const dlBtn = $('#lbDownload');
+  openBtn.href = decURL(m);
+  dlBtn.href = decURL(m, true);
+  dlBtn.download = name;
+  openBtn.onclick = e => onFileClick(e, m);
+  dlBtn.onclick = e => onFileClick(e, m);
+
+  // Show cached thumbnail immediately while full resolution decrypts.
+  const thumbUrl = S.thumbs.get(m.file.key);
+  if (thumbUrl) img.src = thumbUrl;
+  else img.removeAttribute('src');
+  loading.hidden = false;
+  if (!dlg.open) dlg.showModal();
+
+  try {
+    let fullUrl;
+    if (swActive()) {
+      fullUrl = decURL(m);
+    } else {
+      fullUrl = URL.createObjectURL(await decryptBlob(m));
+      S.lbUrl = fullUrl;
+    }
+    if (!dlg.open) return;
+    await new Promise((resolve, reject) => {
+      const pre = new Image();
+      pre.onload = resolve;
+      pre.onerror = () => reject(new Error('加载失败'));
+      pre.src = fullUrl;
+    });
+    if (dlg.open) img.src = fullUrl;
+  } catch {
+    if (dlg.open) toast('原图加载失败，当前显示缩略图', 2500);
+  } finally {
+    loading.hidden = true;
+  }
+}
+
+$('#lbClose').addEventListener('click', closeLightbox);
+$('#lbStage').addEventListener('click', e => { if (e.target === $('#lbStage')) closeLightbox(); });
+$('#lightbox').addEventListener('close', () => {
+  $('#lbImg').removeAttribute('src');
+  if (S.lbUrl) { URL.revokeObjectURL(S.lbUrl); S.lbUrl = null; }
+});
+
 function fileBubble(m) {
   if (m.bad || !m.meta) {
     return h('div', { class: 'bubble file bad' }, h('div', { class: 'ext', text: '?' }),
-      h('div', {}, h('div', { class: 'fname', text: '无法解密的文件' }), h('div', { class: 'fsize', text: fmtSize(m.file.size) })));
+      h('div', { class: 'finfo' }, h('div', { class: 'fname', text: '无法解密的文件' }), h('div', { class: 'fsize', text: fmtSize(m.file.size) })));
   }
   const f = m.meta;
   const name = C.cleanName(f.name);
   const caption = h('div', { class: 'caption', text: `${name} · ${fmtSize(f.size)}`, title: name });
   if (m.file.thumb) {
     const w = f.w || 240, hh = f.h || 180;
-    const s = Math.min(1, 300 / w, 340 / hh);
+    const s = Math.min(1, 320 / w, 360 / hh);
     const img = h('img', { alt: name });
     img.style.width = `${Math.round(w * s)}px`;
     img.style.aspectRatio = `${w} / ${hh}`;
     loadThumb(m, img);
-    return [h('a', { class: 'bubble media', href: decURL(m), target: '_blank', rel: 'noopener', onclick: e => onFileClick(e, m) }, img), caption];
+    return [h('a', {
+      class: 'bubble media',
+      href: decURL(m),
+      onclick: e => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey) return onFileClick(e, m);
+        e.preventDefault();
+        openLightbox(m);
+      },
+    }, img), caption];
   }
   if (/^video\/(mp4|webm)$/.test(f.mime) && swActive()) {
     return [h('div', { class: 'bubble media' }, h('video', { src: decURL(m), controls: true, preload: 'metadata', playsinline: true })), caption];
@@ -421,9 +845,10 @@ function fileBubble(m) {
   if (/^audio\//.test(f.mime) && swActive()) {
     return [h('div', { class: 'bubble' }, h('audio', { src: decURL(m), controls: true, preload: 'none' })), caption];
   }
+  const ext = extOf(name);
   return h('a', { class: 'bubble file', href: decURL(m, true), download: name, onclick: e => onFileClick(e, m) },
-    h('div', { class: 'ext', text: extOf(name).slice(0, 5) }),
-    h('div', {}, h('div', { class: 'fname', text: name }), h('div', { class: 'fsize', text: fmtSize(f.size) })));
+    h('div', { class: `ext ${extClass(ext)}`, text: ext.slice(0, 5) }),
+    h('div', { class: 'finfo' }, h('div', { class: 'fname', text: name }), h('div', { class: 'fsize', text: fmtSize(f.size) })));
 }
 
 function actBtn(label, fn, cls = '') {
@@ -431,16 +856,35 @@ function actBtn(label, fn, cls = '') {
 }
 
 // Two-tap confirmation instead of a modal.
-function confirmBtn(label, onConfirm, cls = 'act danger') {
+function confirmBtn(label, onConfirm, cls = 'act danger', armedLabel = `确认${label}`) {
   let armed = null;
   const b = h('button', { class: cls, type: 'button', text: label });
   b.addEventListener('click', () => {
-    if (armed) { clearTimeout(armed); armed = null; onConfirm(); return; }
-    b.textContent = `确认${label}`;
+    if (armed) { clearTimeout(armed); armed = null; b.textContent = label; b.classList.remove('arm'); onConfirm(); return; }
+    b.textContent = armedLabel;
     b.classList.add('arm');
     armed = setTimeout(() => { armed = null; b.textContent = label; b.classList.remove('arm'); }, 6000);
   });
   return b;
+}
+
+function textBubble(m) {
+  if (m.bad) return h('div', { class: 'bubble text bad', text: '（无法解密：可能是用另一个账号加密的）' });
+  const text = m.plain || '';
+  const lineCount = (text.match(/\n/g) || []).length + 1;
+  const isLong = lineCount > 14 || text.length > 600;
+  const bubble = h('div', { class: 'bubble text' + (isLong ? ' clamp' : '') }, linkify(text));
+  if (!isLong) return bubble;
+  const toggle = h('button', {
+    class: 'expand-btn',
+    type: 'button',
+    text: `展开全文（${text.length} 字）`,
+    onclick: () => {
+      const clamped = bubble.classList.toggle('clamp');
+      toggle.textContent = clamped ? `展开全文（${text.length} 字）` : '收起';
+    },
+  });
+  return [bubble, toggle];
 }
 
 function msgNode(m) {
@@ -462,24 +906,22 @@ function msgNode(m) {
   actions.append(confirmBtn('删除', () => deleteMsg(m)));
   meta.append(actions);
 
-  const body = m.kind === 'text'
-    ? (m.bad ? h('div', { class: 'bubble text bad', text: '（无法解密：可能是用另一个账号加密的）' }) : h('div', { class: 'bubble text' }, linkify(m.plain)))
-    : fileBubble(m);
+  const body = m.kind === 'text' ? textBubble(m) : fileBubble(m);
   return h('article', { class: 'msg' + (mine ? ' mine' : ''), 'data-id': m.id }, meta, body);
 }
 
-async function copyText(t) {
+async function copyText(t, doneMsg = '已复制') {
   try {
     await navigator.clipboard.writeText(t);
   } catch {
-    const ta = h('textarea', { style: 'position:fixed;top:0;opacity:0' });
+    const ta = h('textarea', { class: 'sr-only' });
     ta.value = t;
     document.body.append(ta);
     ta.select();
     document.execCommand('copy');
     ta.remove();
   }
-  toast('已复制');
+  toast(doneMsg);
 }
 
 async function setPinned(m, pinned) {
@@ -496,7 +938,7 @@ async function deleteMsg(m) {
 function setStatus(ok) {
   const d = $('#status');
   d.className = 'dot ' + (ok ? 'ok' : 'bad');
-  d.title = ok ? '已连接' : '连接断开，正在重连';
+  d.title = ok ? '已实时连接' : '连接断开，正在重连';
 }
 
 function stopEvents() {
@@ -558,7 +1000,7 @@ async function loadOlder() {
     const fromBottom = el.scrollHeight - el.scrollTop;
     ingest(res.messages);
     S.hasMore = res.more;
-    renderAll();
+    prependOlder(res.messages);
     el.scrollTop = el.scrollHeight - fromBottom;
   } catch (e) {
     toast('加载失败：' + e.message);
@@ -571,11 +1013,19 @@ new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) loadOlder()
 
 // ---------- composing text ----------
 const input = $('#input');
+const sendBtn = $('#send');
+const utf8Len = s => new TextEncoder().encode(s).length;
+
+function syncSendState() {
+  sendBtn.disabled = !input.value.trim();
+}
+
 function autosize() {
   input.style.height = 'auto';
   input.style.height = Math.min(input.scrollHeight + 2, window.innerHeight * 0.4) + 'px';
 }
-input.addEventListener('input', autosize);
+
+input.addEventListener('input', () => { autosize(); syncSendState(); });
 input.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && !isTouch) {
     e.preventDefault();
@@ -588,13 +1038,17 @@ async function sendText(text) {
   const fromInput = text === undefined;
   if (fromInput) text = input.value;
   if (!text.trim()) return;
-  if (fromInput) { input.value = ''; autosize(); }
+  if (utf8Len(text) > MAX_TEXT_BYTES) {
+    toast('文字过长（超过 1.4 MB），请保存为文件再发送', 3500);
+    return;
+  }
+  if (fromInput) { input.value = ''; autosize(); syncSendState(); }
   try {
     const m = await api('/api/text', { method: 'POST', json: { text: await C.sealText(S.key, 'text', text) } });
     m.plain = text;
     addMsg(m, true);
   } catch (e) {
-    if (fromInput && !input.value) { input.value = text; autosize(); }
+    if (fromInput && !input.value) { input.value = text; autosize(); syncSendState(); }
     toast('发送失败：' + e.message, 3000);
   }
 }
@@ -606,7 +1060,9 @@ $('#fileInput').addEventListener('change', e => {
   e.target.value = '';
 });
 
-input.addEventListener('paste', e => {
+// Global paste: lets users paste screenshots/files from anywhere in the app.
+window.addEventListener('paste', e => {
+  if ($('#app').hidden || $('#settings').open || $('#lightbox').open) return;
   const files = [...(e.clipboardData?.files || [])];
   if (!files.length) return;
   e.preventDefault();
@@ -617,8 +1073,8 @@ input.addEventListener('paste', e => {
 
 let dragDepth = 0;
 const hasFiles = e => [...(e.dataTransfer?.types || [])].includes('Files');
-window.addEventListener('dragenter', e => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; $('#dropOverlay').hidden = false; });
-window.addEventListener('dragover', e => { if (hasFiles(e)) e.preventDefault(); });
+window.addEventListener('dragenter', e => { if (!hasFiles(e) || $('#app').hidden) return; e.preventDefault(); dragDepth++; $('#dropOverlay').hidden = false; });
+window.addEventListener('dragover', e => { if (hasFiles(e) && !$('#app').hidden) e.preventDefault(); });
 window.addEventListener('dragleave', e => { if (!hasFiles(e)) return; if (--dragDepth <= 0) { dragDepth = 0; $('#dropOverlay').hidden = true; } });
 window.addEventListener('drop', e => {
   if (!hasFiles(e)) return;
@@ -626,7 +1082,22 @@ window.addEventListener('drop', e => {
   dragDepth = 0;
   $('#dropOverlay').hidden = true;
   if ($('#app').hidden) return;
-  enqueue([...e.dataTransfer.files]);
+  const items = [...(e.dataTransfer?.items || [])];
+  const files = [];
+  let skippedDirs = 0;
+  if (items.length && items.some(it => typeof it.webkitGetAsEntry === 'function')) {
+    for (const it of items) {
+      if (it.kind !== 'file') continue;
+      const entry = it.webkitGetAsEntry();
+      if (entry && entry.isDirectory) { skippedDirs++; continue; }
+      const f = it.getAsFile();
+      if (f) files.push(f);
+    }
+  } else {
+    files.push(...e.dataTransfer.files);
+  }
+  if (skippedDirs > 0) toast('暂不支持直接拖入文件夹，请先打包成 zip', 3200);
+  if (files.length) enqueue(files);
 });
 
 // ---------- encrypted uploads ----------
@@ -639,14 +1110,24 @@ const MIME = {
 };
 const guessMime = name => MIME[(name.split('.').pop() || '').toLowerCase()] || 'application/octet-stream';
 
+function cleanupPending(p) {
+  if (p.previewUrl) { URL.revokeObjectURL(p.previewUrl); p.previewUrl = null; }
+  p.el.remove();
+  updateEmptyAndFilterUI(countVisible());
+}
+
 function enqueue(files) {
+  let added = 0;
   for (const file of files) {
     if (S.cfg && file.size > S.cfg.maxFile) { toast(`${file.name} 超过 ${fmtSize(S.cfg.maxFile)} 上限`, 3000); continue; }
-    const p = { file, id: null, cancelled: false, xhrs: new Set() };
+    const previewUrl = /^image\//.test(file.type) && file.size < 40e6 ? URL.createObjectURL(file) : null;
+    const p = { file, id: null, cancelled: false, xhrs: new Set(), previewUrl };
     p.el = pendingNode(p);
     $('#pending').append(p.el);
     S.queue.push(p);
+    added++;
   }
+  if (!added) return;
   $('#empty').hidden = true;
   scrollToBottom();
   pump();
@@ -657,11 +1138,12 @@ async function pump() {
   S.uploading = true;
   while (S.queue.length) {
     const p = S.queue.shift();
+    if (p.cancelled) { cleanupPending(p); continue; }
     try {
       await uploadFile(p);
-      p.el.remove();
+      cleanupPending(p);
     } catch (e) {
-      if (p.cancelled) p.el.remove();
+      if (p.cancelled) cleanupPending(p);
       else markFailed(p, e);
     }
   }
@@ -669,13 +1151,17 @@ async function pump() {
 }
 
 function pendingNode(p) {
-  return h('article', { class: 'msg mine pending' },
+  const thumb = p.previewUrl ? h('img', { class: 'pending-thumb', src: p.previewUrl, alt: '' }) : null;
+  return h('article', { class: 'msg mine pending fresh' },
     h('div', { class: 'meta' }, h('span', { class: 'pmeta', text: '加密发送中' }),
       h('div', { class: 'actions' }, actBtn('取消', () => cancelUpload(p)))),
     h('div', { class: 'bubble' },
-      h('div', { class: 'fname', text: p.file.name || '未命名文件' }),
-      h('div', { class: 'progress' }, h('i')),
-      h('div', { class: 'pstatus', text: `等待中 · ${fmtSize(p.file.size)}` })));
+      h('div', { class: 'pending-head' },
+        thumb,
+        h('div', { class: 'finfo' },
+          h('div', { class: 'fname', text: p.file.name || '未命名文件' }),
+          h('div', { class: 'pstatus', text: `等待中 · ${fmtSize(p.file.size)}` }))),
+      h('div', { class: 'progress' }, h('i'))));
 }
 
 function setProgress(p, frac, text) {
@@ -704,13 +1190,14 @@ function cancelUpload(p) {
   if (p.id) api(`/api/uploads/${p.id}`, { method: 'DELETE' }).catch(() => {});
   if (!S.queue.includes(p) && !p.el.classList.contains('failed')) return; // pump removes it
   S.queue = S.queue.filter(q => q !== p);
-  p.el.remove();
+  cleanupPending(p);
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-function putChunk(p, i, data, onprog) {
+function putChunk(p, attempt, i, data, onprog) {
   return new Promise((resolve, reject) => {
+    if (p.cancelled || attempt.aborted) { reject(new Error('已中止')); return; }
     const x = new XMLHttpRequest();
     p.xhrs.add(x);
     x.open('PUT', `/api/uploads/${p.id}/${i}`);
@@ -727,12 +1214,12 @@ function putChunk(p, i, data, onprog) {
   });
 }
 
-async function withRetry(p, fn, tries = 6) {
+async function withRetry(p, attempt, fn, tries = 6) {
   for (let k = 0; ; k++) {
     try { return await fn(); }
     catch (e) {
       const permanent = e.status >= 400 && e.status < 500 && ![408, 429].includes(e.status);
-      if (p.cancelled || permanent || k >= tries - 1) throw e;
+      if (p.cancelled || attempt.aborted || permanent || k >= tries - 1) throw e;
       await sleep(Math.min(15000, 1000 * 2 ** k));
     }
   }
@@ -766,6 +1253,7 @@ async function uploadFile(p) {
   const f = p.file;
   const CHUNK = S.cfg.chunkSize;
   const P = CHUNK - 16; // plaintext per chunk, so each encrypted chunk is exactly CHUNK
+  const attempt = { aborted: false };
   if (!p.n) {
     p.n = Math.max(1, Math.ceil(f.size / P));
     p.base = crypto.getRandomValues(new Uint8Array(12));
@@ -795,6 +1283,7 @@ async function uploadFile(p) {
   const inflight = new Map();
   const t0 = performance.now();
   const update = () => {
+    if (attempt.aborted || p.cancelled) return;
     let sent = base;
     for (const v of inflight.values()) sent += v;
     const secs = (performance.now() - t0) / 1000;
@@ -804,21 +1293,30 @@ async function uploadFile(p) {
   };
   update();
 
+  let firstErr = null;
   const worker = async () => {
-    while (todo.length) {
-      if (p.cancelled) throw new Error('已取消');
+    while (todo.length && !attempt.aborted && !p.cancelled) {
       const i = todo.shift();
       const pl = plainLen(i);
-      const plain = new Uint8Array(await f.slice(i * P, i * P + pl).arrayBuffer());
-      const ct = await C.encChunk(S.key, p.base, i, p.n, plain);
-      await withRetry(p, () => putChunk(p, i, ct, n => { inflight.set(i, n * pl / ct.length); update(); }));
-      inflight.delete(i);
-      base += pl;
-      p.done.add(i);
-      update();
+      try {
+        const plain = new Uint8Array(await f.slice(i * P, i * P + pl).arrayBuffer());
+        if (attempt.aborted || p.cancelled) return;
+        const ct = await C.encChunk(S.key, p.base, i, p.n, plain);
+        await withRetry(p, attempt, () => putChunk(p, attempt, i, ct, n => { inflight.set(i, n * pl / ct.length); update(); }));
+        inflight.delete(i);
+        base += pl;
+        p.done.add(i);
+        update();
+      } catch (e) {
+        if (!firstErr) firstErr = e;
+        attempt.aborted = true;
+        for (const x of p.xhrs) x.abort();
+        return;
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(3, Math.max(1, todo.length)) }, worker));
+  if (firstErr) throw firstErr;
   if (p.cancelled) throw new Error('已取消');
 
   setProgress(p, 1, '处理中…');
@@ -827,7 +1325,7 @@ async function uploadFile(p) {
   if (p.thumb) { meta.w = p.thumb.w; meta.h = p.thumb.h; }
   const body = { meta: await C.sealText(S.key, 'meta', JSON.stringify(meta)) };
   if (p.thumb) body.thumb = C.b64e(await C.seal(S.key, 'thumb', p.thumb.data));
-  const m = await withRetry(p, () => api(`/api/uploads/${p.id}/finish`, { method: 'POST', json: body }), 3);
+  const m = await withRetry(p, attempt, () => api(`/api/uploads/${p.id}/finish`, { method: 'POST', json: body }), 3);
   m.meta = meta;
   addMsg(m, true);
 }
@@ -882,21 +1380,81 @@ if ('serviceWorker' in navigator) {
 }
 
 // ---------- settings ----------
-async function loadSessions() {
-  const box = $('#sessions');
-  try {
-    const { sessions, current } = await api('/api/sessions');
-    box.replaceChildren(...sessions.map(s => h('div', { class: 'sess' },
-      h('div', { class: 'sess-main' },
-        h('div', { class: 'sess-name' }, h('span', { text: s.name }),
-          s.id === current ? h('span', { class: 'tag', text: '本机' }) : null,
-          h('span', { class: 'tag dim', text: s.kind === 'cli' ? '命令行' : '网页' })),
-        h('div', { class: 'sess-sub', text: `${uaSummary(s.ua)} · ${s.ip || '未知 IP'} · ${ago(s.lastSeen)}活动` })),
-      s.id === current ? null : confirmBtn('退出', async () => {
+function sessionRow(s, current) {
+  const isCur = s.id === current;
+  const main = h('div', { class: 'sess-main' });
+  const btns = h('div', { class: 'sess-btns' });
+  const row = h('div', { class: 'sess' }, main, btns);
+
+  function renderView() {
+    main.replaceChildren(
+      h('div', { class: 'sess-name' },
+        h('span', { text: s.name }),
+        isCur ? h('span', { class: 'tag', text: '本机' }) : null,
+        h('span', { class: 'tag dim', text: s.kind === 'cli' ? '命令行' : '网页' })),
+      h('div', { class: 'sess-sub', text: `${uaSummary(s.ua)} · ${s.ip || '未知 IP'} · ${ago(s.lastSeen)}活动` }));
+    btns.replaceChildren(
+      h('button', { class: 'small-btn', type: 'button', text: '改名', onclick: renderEdit }),
+      isCur ? null : confirmBtn('退出', async () => {
         try { await api(`/api/sessions/${s.id}`, { method: 'DELETE' }); toast(`已让“${s.name}”退出`); }
         catch (e) { toast('操作失败：' + e.message); }
         loadSessions();
-      }, 'small-btn danger'))));
+      }, 'small-btn danger'));
+  }
+
+  function renderEdit() {
+    const inp = h('input', { type: 'text', maxlength: 32, value: s.name });
+    const save = async () => {
+      const v = inp.value.trim().slice(0, 32);
+      if (!v) return;
+      try {
+        await api(`/api/sessions/${s.id}`, { method: 'PATCH', json: { name: v } });
+        s.name = v;
+        if (isCur) {
+          S.device = v;
+          $('#deviceName').value = v;
+          localStorage.setItem('drop.device', v);
+        }
+        toast(`已改名为“${v}”`);
+        renderView();
+      } catch (e) {
+        toast('改名失败：' + e.message);
+      }
+    };
+    inp.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); save(); }
+      else if (e.key === 'Escape') { e.preventDefault(); renderView(); }
+    });
+    main.replaceChildren(h('div', { class: 'sess-edit' }, inp));
+    btns.replaceChildren(
+      h('button', { class: 'small-btn send-sm', type: 'button', text: '保存', onclick: save }),
+      h('button', { class: 'small-btn', type: 'button', text: '取消', onclick: renderView }));
+    inp.focus();
+    inp.select();
+  }
+
+  renderView();
+  return row;
+}
+
+async function loadSessions() {
+  const box = $('#sessions');
+  const zone = $('#revokeZone');
+  try {
+    const { sessions, current } = await api('/api/sessions');
+    box.replaceChildren(...sessions.map(s => sessionRow(s, current)));
+    const otherCount = sessions.filter(s => s.id !== current).length;
+    if (otherCount > 0) {
+      zone.replaceChildren(confirmBtn('退出其他所有设备', async () => {
+        try {
+          const r = await api('/api/sessions/revoke-others', { method: 'POST' });
+          toast(`已让 ${r.signedOut} 台设备退出`);
+          loadSessions();
+        } catch (e) { toast('操作失败：' + e.message); }
+      }, 'danger', `确认退出其他 ${otherCount} 台设备`));
+    } else {
+      zone.replaceChildren();
+    }
   } catch (e) {
     box.textContent = '读取失败：' + e.message;
   }
@@ -923,15 +1481,32 @@ function cliHelp() {
   ].join('\n');
 }
 
+$('#copyCli').addEventListener('click', () => copyText($('#cliHelp').textContent, '已复制命令行说明'));
+
 $('#settingsBtn').addEventListener('click', async () => {
   $('#deviceName').value = S.device;
   $('#cliHelp').textContent = cliHelp();
+  applyTheme(currentTheme());
   $('#settings').showModal();
   loadSessions();
   try {
     const st = await api('/api/stats');
     const ttl = st.fileTTLDays > 0 ? `文件保留 ${st.fileTTLDays} 天（点“永久保留”可免清理）` : '文件永久保留';
-    $('#stats').textContent = `${st.texts} 条文字，${st.files} 个文件，共 ${fmtSize(st.bytes)}。服务器剩余 ${fmtSize(st.diskFree)}。${ttl}；单个文件上限 ${fmtSize(st.maxFile)}。`;
+    const freeStr = st.diskFree >= 0 ? `服务器剩余 ${fmtSize(st.diskFree)}。` : '';
+    $('#stats').textContent = `${st.texts} 条文字，${st.files} 个文件，共 ${fmtSize(st.bytes)}。${freeStr}${ttl}；单个文件上限 ${fmtSize(st.maxFile)}。`;
+    const meter = $('#statsMeter');
+    if (st.diskFree >= 0) {
+      const usableFree = Math.max(0, st.diskFree - st.minFree);
+      const pool = st.bytes + usableFree;
+      const pct = pool > 0 ? Math.min(100, (st.bytes / pool) * 100) : 100;
+      const fill = $('#statsFill');
+      fill.style.width = `${Math.max(pct, st.bytes > 0 ? 2 : 0).toFixed(1)}%`;
+      fill.className = pct > 90 ? 'crit' : pct > 75 ? 'warn' : '';
+      $('#statsMeta').textContent = `已用 ${fmtSize(st.bytes)} · 可上传余量 ${fmtSize(usableFree)}（保留安全水位 ${fmtSize(st.minFree)}）`;
+      meter.hidden = false;
+    } else {
+      meter.hidden = true;
+    }
   } catch (e) { $('#stats').textContent = '读取失败：' + e.message; }
 });
 
@@ -946,14 +1521,7 @@ $('#saveDevice').addEventListener('click', async () => {
     toast('已保存，之后发的消息会用这个名字');
   } catch (e) { toast('保存失败：' + e.message); }
 });
-$('#revokeOthers').addEventListener('click', async () => {
-  if (!confirm('除了这台设备，其他所有浏览器和命令行都会退出登录。继续？')) return;
-  try {
-    const r = await api('/api/sessions/revoke-others', { method: 'POST' });
-    toast(`已让 ${r.signedOut} 台设备退出`);
-    loadSessions();
-  } catch (e) { toast('操作失败：' + e.message); }
-});
+
 $('#pwForm').addEventListener('submit', async e => {
   e.preventDefault();
   const cur = $('#pwCur').value, n1 = $('#pwNew').value, n2 = $('#pwNew2').value;
@@ -975,7 +1543,7 @@ $('#pwForm').addEventListener('submit', async e => {
     const r = await api('/api/password', { method: 'POST', json: {
       auth: old.auth, newAuth: fresh.auth, salt, iter: C.ITER, wrapped: await C.rewrap(old.kek, fresh.kek, acc.wrapped),
     } });
-    for (const id of ['#pwCur', '#pwNew', '#pwNew2']) $(id).value = '';
+    resetPasswordFields(['pwCur', 'pwNew', 'pwNew2']);
     msg.textContent = r.signedOut ? `已修改。其他 ${r.signedOut} 台设备已退出，需要用新密码重新登录。` : '已修改。';
     loadSessions();
   } catch (x) {
@@ -984,6 +1552,7 @@ $('#pwForm').addEventListener('submit', async e => {
     btn.disabled = false;
   }
 });
+
 $('#logout').addEventListener('click', async () => {
   await api('/api/logout', { method: 'POST' }).catch(() => {});
   $('#settings').close();

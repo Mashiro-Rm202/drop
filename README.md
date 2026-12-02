@@ -21,6 +21,7 @@ A self-hosted, end-to-end encrypted "send to my other devices" app (web + PWA + 
 ```bash
 git clone https://github.com/Mashiro-Rm202/drop.git
 cd drop/deploy
+mkdir -p data && chown 10001:10001 data   # Linux 下避免容器非 root 用户无写权限
 docker compose up -d --build
 
 # 创建账号，随机密码只输出这一次，请存进密码管理器
@@ -38,6 +39,8 @@ docker exec drop /drop -init
 | `DROP_MAX_FILE_MB` | `20480` | 单个文件上限 |
 | `DROP_MIN_FREE_MB` | `10240` | 磁盘剩余低于这个值时拒绝上传 |
 | `DROP_CHUNK_MB` | `8` | 上传分块大小（1–90）。在 Cloudflare 后面要小于 100 |
+| `DROP_TRUST_PROXY` | `loopback,private` | 允许读取反代客户端 IP 头的来源（支持 `none`、`loopback`、`private` 或逗号分隔 IP/CIDR） |
+| `DROP_PROXY_HEADER` | `X-Real-IP` | 反向代理传递真实客户端 IP 的请求头（例如 `CF-Connecting-IP`） |
 
 数据都在 `data/` 目录，备份整个目录即可。备份里只有密文。
 

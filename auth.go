@@ -19,8 +19,10 @@ const (
 	cookieTTL   = 400 * 24 * time.Hour
 	cookieRenew = 30 * 24 * time.Hour
 
-	loginWindow   = 15 * time.Minute
-	loginMaxFails = 10
+	loginWindow    = 15 * time.Minute
+	loginMaxFails  = 10
+	globalMaxFails = 30
+	maxTrackedIPs  = 4096
 )
 
 // Auth signs session IDs so a cookie or token can't be forged; whether the
@@ -28,8 +30,9 @@ const (
 type Auth struct {
 	secret []byte
 
-	fmu   sync.Mutex
-	fails map[string]*failRec
+	fmu        sync.Mutex
+	fails      map[string]*failRec
+	globalFail failRec
 }
 
 type failRec struct {
@@ -88,8 +91,12 @@ func (a *Auth) ParseToken(v string) (string, bool) {
 func (a *Auth) LoginAllowed(ip string) bool {
 	a.fmu.Lock()
 	defer a.fmu.Unlock()
+	now := time.Now()
+	if a.globalFail.n >= globalMaxFails && now.Sub(a.globalFail.start) <= loginWindow {
+		return false
+	}
 	r := a.fails[ip]
-	if r == nil || time.Since(r.start) > loginWindow {
+	if r == nil || now.Sub(r.start) > loginWindow {
 		return true
 	}
 	return r.n < loginMaxFails
@@ -99,6 +106,11 @@ func (a *Auth) LoginFailed(ip string) {
 	a.fmu.Lock()
 	defer a.fmu.Unlock()
 	now := time.Now()
+	if a.globalFail.n == 0 || now.Sub(a.globalFail.start) > loginWindow {
+		a.globalFail = failRec{n: 1, start: now}
+	} else {
+		a.globalFail.n++
+	}
 	for k, r := range a.fails { // keep the map small
 		if now.Sub(r.start) > loginWindow {
 			delete(a.fails, k)
@@ -106,6 +118,9 @@ func (a *Auth) LoginFailed(ip string) {
 	}
 	r := a.fails[ip]
 	if r == nil {
+		if len(a.fails) >= maxTrackedIPs {
+			return
+		}
 		r = &failRec{start: now}
 		a.fails[ip] = r
 	}
@@ -115,5 +130,6 @@ func (a *Auth) LoginFailed(ip string) {
 func (a *Auth) LoginOK(ip string) {
 	a.fmu.Lock()
 	delete(a.fails, ip)
+	a.globalFail = failRec{}
 	a.fmu.Unlock()
 }

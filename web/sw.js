@@ -40,15 +40,35 @@ async function receiveShare(req) {
   }
 }
 
+const MAX_META_CACHE = 200;
 const metaCache = new Map();
+let cachedSid = null;
+
+function syncCacheSession(sid) {
+  if (sid !== cachedSid) {
+    metaCache.clear();
+    cachedSid = sid || null;
+  }
+}
 
 async function fileInfo(id, key) {
-  if (metaCache.has(id)) return metaCache.get(id);
+  if (metaCache.has(id)) {
+    const val = metaCache.get(id);
+    metaCache.delete(id);
+    metaCache.set(id, val);
+    return val;
+  }
   const r = await fetch(`/api/messages/${id}`, { credentials: 'same-origin' });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   const m = await r.json();
-  if (m.kind !== 'file') throw new Error('not a file');
-  const info = { blob: m.file.key, meta: JSON.parse(await C.openText(key, 'meta', m.file.meta)) };
+  if (m.kind !== 'file' || !m.file) throw new Error('not a file');
+  const meta = JSON.parse(await C.openText(key, 'meta', m.file.meta));
+  if (!C.validateMeta(meta, m.file.size)) throw new Error('文件元数据异常');
+  const info = { blob: m.file.key, meta };
+  if (metaCache.size >= MAX_META_CACHE) {
+    const oldest = metaCache.keys().next().value;
+    if (oldest !== undefined) metaCache.delete(oldest);
+  }
   metaCache.set(id, info);
   return info;
 }
@@ -58,7 +78,11 @@ const plain = (status, text) => new Response(text, { status, headers: { 'Content
 async function serveDecrypted(req, id, download) {
   let rec;
   try { rec = await C.loadKey(); } catch { rec = null; }
-  if (!rec || !rec.key) return plain(403, '这台设备还没有登录，请先打开 Drop 输入密码。');
+  if (!rec || !rec.key) {
+    syncCacheSession(null);
+    return plain(403, '这台设备还没有登录，请先打开 Drop 输入密码。');
+  }
+  syncCacheSession(rec.sid);
   const key = rec.key;
   let info;
   try { info = await fileInfo(id, key); } catch (err) { return plain(404, '找不到文件或无法解密：' + err.message); }

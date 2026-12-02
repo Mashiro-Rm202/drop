@@ -3,6 +3,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -87,9 +89,28 @@ func saveConfig(c *Config) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	b, _ := json.MarshalIndent(c, "", "  ")
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_ = f.Chmod(0o600)
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, p)
@@ -126,13 +147,33 @@ type Client struct {
 func newClient(base, token string) *Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.ResponseHeaderTimeout = 2 * time.Minute
-	return &Client{base: base, token: token, hc: &http.Client{Transport: tr}}
+	hc := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("重定向次数过多")
+			}
+			prev := via[len(via)-1].URL
+			if prev.Scheme == "https" && req.URL.Scheme != "https" {
+				return errors.New("拒绝从 https 重定向到非安全连接")
+			}
+			if !strings.EqualFold(prev.Host, req.URL.Host) {
+				return errors.New("拒绝跨域名重定向")
+			}
+			return nil
+		},
+	}
+	return &Client{base: base, token: token, hc: hc}
 }
 
 var userAgent = fmt.Sprintf("drop-cli/%s (%s/%s)", version, runtime.GOOS, runtime.GOARCH)
 
 func (c *Client) do(method, path string, body io.Reader, ctype string) (*http.Response, error) {
-	req, err := http.NewRequest(method, c.base+path, body)
+	return c.doCtx(context.Background(), method, path, body, ctype)
+}
+
+func (c *Client) doCtx(ctx context.Context, method, path string, body io.Reader, ctype string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -332,11 +373,12 @@ func deviceName() string {
 }
 
 func login(args []string) error {
+	oldCfg, oldErr := loadConfig()
 	raw := ""
 	if len(args) > 0 {
 		raw = args[0]
-	} else if old, err := loadConfig(); err == nil {
-		raw = old.URL
+	} else if oldErr == nil {
+		raw = oldCfg.URL
 	}
 	if raw == "" {
 		var err error
@@ -347,9 +389,6 @@ func login(args []string) error {
 	base, err := normalizeURL(raw)
 	if err != nil {
 		return err
-	}
-	if old, err := loadConfig(); err == nil { // replace an older login cleanly
-		newClient(old.URL, old.Token).call("POST", "/api/logout", nil, nil)
 	}
 
 	pw, err := readSecret("密码: ")
@@ -369,6 +408,8 @@ func login(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer clear(kek)
+	defer clear(auth)
 	var lr struct {
 		Token   string `json:"token"`
 		SID     string `json:"sid"`
@@ -387,10 +428,15 @@ func login(args []string) error {
 		c.call("POST", "/api/logout", nil, nil)
 		return errors.New("无法解开加密钥匙")
 	}
+	defer clear(key)
 	cfg := &Config{URL: base, Token: lr.Token, SID: lr.SID, Device: deviceName(), Key: base64.StdEncoding.EncodeToString(key)}
 	if err := saveConfig(cfg); err != nil {
 		c.call("POST", "/api/logout", nil, nil)
 		return err
+	}
+	// Revoke the previous session only after the replacement login is persisted.
+	if oldErr == nil && oldCfg.Token != "" && oldCfg.Token != cfg.Token {
+		newClient(oldCfg.URL, oldCfg.Token).call("POST", "/api/logout", nil, nil)
 	}
 	p, _ := configPath()
 	fmt.Fprintf(os.Stderr, "已登录，设备名“%s”（可在网页设置里改名或让它退出）。\n密钥保存在 %s\n", cfg.Device, p)
@@ -532,7 +578,8 @@ func startProgress(label string, total int64) *progress {
 				return
 			case <-t.C:
 				d := p.done.Load()
-				speed := float64(d) / time.Since(p.start).Seconds()
+				secs := max(time.Since(p.start).Seconds(), 0.001)
+				speed := float64(d) / secs
 				pct := 100.0
 				if p.total > 0 {
 					pct = float64(d) * 100 / float64(p.total)
@@ -575,17 +622,26 @@ func sendFiles(paths []string) error {
 	return nil
 }
 
-func retry(fn func() error) error {
+func retryCtx(ctx context.Context, fn func() error) error {
 	var err error
 	for k := 0; k < 6; k++ {
 		if err = fn(); err == nil {
 			return nil
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		var ae *apiError
 		if errors.As(err, &ae) && ae.Status >= 400 && ae.Status < 500 && ae.Status != 408 && ae.Status != 429 {
 			return err
 		}
-		time.Sleep(time.Duration(1<<k) * time.Second)
+		timer := time.NewTimer(time.Duration(1<<k) * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 	return err
 }
@@ -632,6 +688,11 @@ func uploadFile(c *Client, me Me, path string) error {
 		return errors.New("服务器分块设置已变化，请重试")
 	}
 
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stopSig()
+	ctx, cancel := context.WithCancel(sigCtx)
+	defer cancel()
+
 	prog := startProgress(name, size)
 	jobs := make(chan int)
 	errc := make(chan error, 3)
@@ -642,14 +703,18 @@ func uploadFile(c *Client, me Me, path string) error {
 			defer wg.Done()
 			buf := make([]byte, P)
 			for i := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
 				pl := min(P, size-int64(i)*P)
 				if _, err := f.ReadAt(buf[:pl], int64(i)*P); err != nil && !(errors.Is(err, io.EOF) && pl == 0) {
 					errc <- err
+					cancel()
 					return
 				}
 				ct := encChunk(g, base, i, n, buf[:pl])
-				err := retry(func() error {
-					resp, err := c.do("PUT", fmt.Sprintf("/api/uploads/%s/%d", up.ID, i), bytes.NewReader(ct), "application/octet-stream")
+				err := retryCtx(ctx, func() error {
+					resp, err := c.doCtx(ctx, "PUT", fmt.Sprintf("/api/uploads/%s/%d", up.ID, i), bytes.NewReader(ct), "application/octet-stream")
 					if err != nil {
 						return err
 					}
@@ -658,6 +723,7 @@ func uploadFile(c *Client, me Me, path string) error {
 				})
 				if err != nil {
 					errc <- err
+					cancel()
 					return
 				}
 				prog.done.Add(pl)
@@ -670,6 +736,10 @@ feed:
 		select {
 		case jobs <- i:
 		case sendErr = <-errc:
+			cancel()
+			break feed
+		case <-ctx.Done():
+			sendErr = ctx.Err()
 			break feed
 		}
 	}
@@ -698,7 +768,7 @@ feed:
 	if body["meta"], err = sealText(c.key, "meta", string(mj)); err != nil {
 		return err
 	}
-	if err := retry(func() error { _, err := c.call("POST", "/api/uploads/"+up.ID+"/finish", body, nil); return err }); err != nil {
+	if err := retryCtx(ctx, func() error { _, err := c.call("POST", "/api/uploads/"+up.ID+"/finish", body, nil); return err }); err != nil {
 		return err
 	}
 	ok = true

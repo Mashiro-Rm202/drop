@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path"
@@ -45,17 +46,22 @@ const (
 	maxTextB64  = 2 << 20     // ~1.4 MB of plaintext
 	maxMetaB64  = 16 << 10
 	maxThumb    = 768 << 10
+	maxTTLDays  = 36500       // 100 years; prevents time.Duration overflow
+	maxSizeMB   = 1 << 30     // 1 PB; prevents int64 shift overflow
 )
 
 type Config struct {
-	Addr      string
-	DataDir   string
-	CLIDir    string
-	FileTTL   time.Duration
-	TextTTL   time.Duration
-	MaxFile   int64
-	MinFree   int64
-	ChunkSize int64
+	Addr         string
+	DataDir      string
+	CLIDir       string
+	FileTTL      time.Duration
+	TextTTL      time.Duration
+	MaxFile      int64
+	MinFree      int64
+	ChunkSize    int64
+	ProxyHeader  string
+	TrustProxy   []netip.Prefix
+	TrustPrivate bool
 }
 
 func env(name, def string) string {
@@ -65,39 +71,81 @@ func env(name, def string) string {
 	return def
 }
 
-func envInt(name string, def int64) (int64, error) {
+func envInt(name string, def, maxVal int64) (int64, error) {
 	v := os.Getenv(name)
 	if v == "" {
 		return def, nil
 	}
 	n, err := strconv.ParseInt(v, 10, 64)
-	if err != nil || n < 0 {
-		return 0, fmt.Errorf("%s must be a non-negative integer", name)
+	if err != nil || n < 0 || n > maxVal {
+		return 0, fmt.Errorf("%s must be an integer between 0 and %d", name, maxVal)
 	}
 	return n, nil
 }
 
+func parseTrustProxy(spec string) (prefixes []netip.Prefix, trustPrivate bool, err error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		spec = "loopback,private"
+	}
+	for _, part := range strings.Split(spec, ",") {
+		p := strings.TrimSpace(part)
+		switch strings.ToLower(p) {
+		case "", "none", "off", "false":
+			continue
+		case "loopback":
+			prefixes = append(prefixes, netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128"))
+		case "private":
+			trustPrivate = true
+		default:
+			if strings.Contains(p, "/") {
+				pfx, perr := netip.ParsePrefix(p)
+				if perr != nil {
+					return nil, false, fmt.Errorf("invalid DROP_TRUST_PROXY entry %q: %w", p, perr)
+				}
+				prefixes = append(prefixes, pfx)
+			} else {
+				addr, aerr := netip.ParseAddr(p)
+				if aerr != nil {
+					return nil, false, fmt.Errorf("invalid DROP_TRUST_PROXY entry %q: %w", p, aerr)
+				}
+				prefixes = append(prefixes, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
+			}
+		}
+	}
+	return prefixes, trustPrivate, nil
+}
+
 func loadConfig() (*Config, error) {
-	c := &Config{Addr: env("DROP_ADDR", ":8080"), DataDir: env("DROP_DATA", "./data"), CLIDir: env("DROP_CLI_DIR", "/cli")}
+	c := &Config{
+		Addr:        env("DROP_ADDR", ":8080"),
+		DataDir:     env("DROP_DATA", "./data"),
+		CLIDir:      env("DROP_CLI_DIR", "/cli"),
+		ProxyHeader: strings.TrimSpace(env("DROP_PROXY_HEADER", "X-Real-IP")),
+	}
 	var err error
 	var fileDays, textDays, maxMB, freeMB, chunkMB int64
 	for _, p := range []struct {
 		name string
 		def  int64
+		max  int64
 		dst  *int64
 	}{
-		{"DROP_FILE_TTL_DAYS", 30, &fileDays},
-		{"DROP_TEXT_TTL_DAYS", 0, &textDays},
-		{"DROP_MAX_FILE_MB", 20480, &maxMB},
-		{"DROP_MIN_FREE_MB", 10240, &freeMB},
-		{"DROP_CHUNK_MB", 8, &chunkMB},
+		{"DROP_FILE_TTL_DAYS", 30, maxTTLDays, &fileDays},
+		{"DROP_TEXT_TTL_DAYS", 0, maxTTLDays, &textDays},
+		{"DROP_MAX_FILE_MB", 20480, maxSizeMB, &maxMB},
+		{"DROP_MIN_FREE_MB", 10240, maxSizeMB, &freeMB},
+		{"DROP_CHUNK_MB", 8, 90, &chunkMB},
 	} {
-		if *p.dst, err = envInt(p.name, p.def); err != nil {
+		if *p.dst, err = envInt(p.name, p.def, p.max); err != nil {
 			return nil, err
 		}
 	}
 	if chunkMB < 1 || chunkMB > 90 {
 		return nil, errors.New("DROP_CHUNK_MB must be between 1 and 90 (Cloudflare caps bodies at 100 MB)")
+	}
+	if c.TrustProxy, c.TrustPrivate, err = parseTrustProxy(os.Getenv("DROP_TRUST_PROXY")); err != nil {
+		return nil, err
 	}
 	c.FileTTL = time.Duration(fileDays) * 24 * time.Hour
 	c.TextTTL = time.Duration(textDays) * 24 * time.Hour
@@ -114,18 +162,20 @@ type staticFile struct {
 }
 
 type App struct {
-	cfg       *Config
-	store     *Store
-	auth      *Auth
-	sess      *Sessions
-	hub       *Hub
-	ups       *Uploads
-	filesDir  string
-	tmpDir    string
+	cfg         *Config
+	store       *Store
+	auth        *Auth
+	sess        *Sessions
+	hub         *Hub
+	ups         *Uploads
+	filesDir    string
+	tmpDir      string
 	accountPath string
-	vmu       sync.Mutex
-	icons     map[string][]byte
-	static    map[string]staticFile
+	vmu         sync.Mutex
+	accMu       sync.RWMutex
+	account     *Account
+	icons       map[string][]byte
+	static      map[string]staticFile
 }
 
 func main() {
@@ -177,8 +227,8 @@ func run() error {
 		return err
 	}
 	a := &App{cfg: cfg, hub: NewHub(),
-		filesDir:  filepath.Join(cfg.DataDir, "files"),
-		tmpDir:    filepath.Join(cfg.DataDir, "tmp"),
+		filesDir:    filepath.Join(cfg.DataDir, "files"),
+		tmpDir:      filepath.Join(cfg.DataDir, "tmp"),
 		accountPath: filepath.Join(cfg.DataDir, "account.json")}
 	if err := os.RemoveAll(a.tmpDir); err != nil {
 		return err
@@ -228,11 +278,23 @@ func run() error {
 	}()
 	slog.Info("listening", "addr", cfg.Addr, "data", cfg.DataDir, "version", version)
 	err = srv.ListenAndServe()
+	a.ups.AbortAll()
 	a.sess.Flush()
 	if !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (a *App) routes() http.Handler {
@@ -268,7 +330,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /dl/{name}", a.serveCLI)
 	mux.HandleFunc("GET /icons/{name}", a.serveIcon)
 	mux.HandleFunc("GET /", a.serveStatic)
-	return mux
+	return securityHeaders(mux)
 }
 
 // ---------- helpers ----------
@@ -294,6 +356,11 @@ func httpErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+func serverErr(w http.ResponseWriter, op string, err error) {
+	slog.Error(op, "err", err)
+	httpErr(w, http.StatusInternalServerError, "internal server error")
+}
+
 func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(v); err != nil {
 		httpErr(w, 400, "bad json")
@@ -302,16 +369,38 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, v any) bool
 	return true
 }
 
-func clientIP(r *http.Request) string {
-	// Caddy sets X-Real-IP from Cloudflare's CF-Connecting-IP.
-	if ip := strings.TrimSpace(r.Header.Get("X-Real-IP")); ip != "" {
-		return ip
+func (a *App) isTrustedProxy(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if a.cfg.TrustPrivate && (addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast()) {
+		return true
 	}
+	for _, p := range a.cfg.TrustProxy {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
 	}
-	return host
+	remote, parseErr := netip.ParseAddr(host)
+	if parseErr == nil && a.cfg.ProxyHeader != "" && a.isTrustedProxy(remote) {
+		if raw := strings.TrimSpace(r.Header.Get(a.cfg.ProxyHeader)); raw != "" {
+			if first, _, _ := strings.Cut(raw, ","); first != "" {
+				if ip, err := netip.ParseAddr(strings.TrimSpace(first)); err == nil {
+					return ip.Unmap().String()
+				}
+			}
+		}
+	}
+	if parseErr == nil {
+		return remote.Unmap().String()
+	}
+	return cleanLabel(host, 64)
 }
 
 // stripInvisible drops control characters and Unicode bidi overrides.
@@ -443,7 +532,7 @@ func (a *App) requireAuth(h http.HandlerFunc) http.Handler {
 			httpErr(w, http.StatusForbidden, "missing X-Drop header")
 			return
 		}
-		a.sess.Touch(s.ID, clientIP(r))
+		a.sess.Touch(s.ID, a.clientIP(r))
 		if viaCookie && nowMs()-s.Renewed > cookieRenew.Milliseconds() {
 			a.setCookie(w, s.ID)
 			a.sess.MarkRenewed(s.ID)
@@ -455,7 +544,7 @@ func (a *App) requireAuth(h http.HandlerFunc) http.Handler {
 func (a *App) prelogin(w http.ResponseWriter, r *http.Request) {
 	acc, err := a.readAccount()
 	if err != nil {
-		httpErr(w, 500, err.Error())
+		serverErr(w, "read account", err)
 		return
 	}
 	if acc == nil {
@@ -466,7 +555,7 @@ func (a *App) prelogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) login(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := a.clientIP(r)
 	if !a.auth.LoginAllowed(ip) {
 		httpErr(w, http.StatusTooManyRequests, "too many attempts")
 		return
@@ -481,7 +570,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	}
 	acc, err := a.readAccount()
 	if err != nil {
-		httpErr(w, 500, err.Error())
+		serverErr(w, "read account", err)
 		return
 	}
 	if acc == nil {
@@ -505,7 +594,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	}
 	s, err := a.sess.Create(kind, name, cleanLabel(r.UserAgent(), 200), ip)
 	if err != nil {
-		httpErr(w, 500, err.Error())
+		serverErr(w, "create session", err)
 		return
 	}
 	slog.Info("login", "ip", ip, "kind", kind, "device", name)
@@ -524,12 +613,13 @@ func (a *App) signOut(ids ...string) error {
 		return err
 	}
 	a.hub.CloseSessions(gone...)
+	a.ups.AbortSession(gone...)
 	return nil
 }
 
 func (a *App) logout(w http.ResponseWriter, r *http.Request) {
 	if err := a.signOut(sessOf(r).ID); err != nil {
-		httpErr(w, 500, err.Error())
+		serverErr(w, "logout", err)
 		return
 	}
 	clearCookie(w)
@@ -563,7 +653,7 @@ func (a *App) renameSession(w http.ResponseWriter, r *http.Request) {
 	}
 	s, ok, err := a.sess.Rename(r.PathValue("id"), name)
 	if err != nil {
-		httpErr(w, 500, err.Error())
+		serverErr(w, "rename session", err)
 		return
 	}
 	if !ok {
@@ -580,13 +670,17 @@ func (a *App) deleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := a.signOut(id); err != nil {
-		httpErr(w, 500, err.Error())
+		serverErr(w, "delete session", err)
 		return
 	}
 	if id == sessOf(r).ID {
 		clearCookie(w)
 	}
-	slog.Info("session signed out", "id", id[:8], "by", sessOf(r).Name)
+	short := id
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	slog.Info("session signed out", "id", short, "by", sessOf(r).Name)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -599,7 +693,7 @@ func (a *App) revokeOthers(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := a.signOut(ids...); err != nil {
-		httpErr(w, 500, err.Error())
+		serverErr(w, "revoke others", err)
 		return
 	}
 	writeJSON(w, 200, map[string]int{"signedOut": len(ids)})
@@ -619,7 +713,7 @@ func (a *App) getAccount(w http.ResponseWriter, r *http.Request) {
 // changePassword stores a new salt, auth hash and re-wrapped data key, all
 // computed on the device. Every other device is signed out.
 func (a *App) changePassword(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := a.clientIP(r)
 	if !a.auth.LoginAllowed(ip) {
 		httpErr(w, http.StatusTooManyRequests, "too many attempts")
 		return
@@ -656,9 +750,10 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusUnauthorized, "wrong password")
 		return
 	}
+	a.auth.LoginOK(ip)
 	acc.Salt, acc.Iter, acc.AuthHash, acc.Wrapped, acc.Changed = req.Salt, req.Iter, newHash, req.Wrapped, nowMs()
 	if err := a.writeAccount(acc); err != nil {
-		httpErr(w, 500, err.Error())
+		serverErr(w, "write account", err)
 		return
 	}
 	cur := sessOf(r).ID
@@ -669,7 +764,7 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := a.signOut(others...); err != nil {
-		httpErr(w, 500, err.Error())
+		serverErr(w, "sign out others", err)
 		return
 	}
 	slog.Warn("password changed", "by", sessOf(r).Name, "signedOut", len(others))
@@ -714,7 +809,7 @@ func (a *App) postText(w http.ResponseWriter, r *http.Request) {
 	s := sessOf(r)
 	m, err := a.store.Add(Message{Kind: "text", Text: req.Text, Device: s.Name, From: s.ID, Created: nowMs()})
 	if err != nil {
-		httpErr(w, 500, err.Error())
+		serverErr(w, "add text", err)
 		return
 	}
 	m = a.view(m)
@@ -726,7 +821,7 @@ func (a *App) deleteMessage(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	m, ok, err := a.store.Delete(id)
 	if err != nil {
-		httpErr(w, 500, err.Error())
+		serverErr(w, "delete message", err)
 		return
 	}
 	if !ok {
@@ -752,7 +847,7 @@ func (a *App) patchMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	m, ok, err := a.store.SetPinned(id, *req.Pinned)
 	if err != nil {
-		httpErr(w, 500, err.Error())
+		serverErr(w, "pin message", err)
 		return
 	}
 	if !ok {
@@ -829,16 +924,10 @@ func (a *App) events(w http.ResponseWriter, r *http.Request) {
 
 // ---------- uploads ----------
 
-func (a *App) checkSpace(size int64) (int, string) {
-	if size > a.cfg.MaxFile+(a.cfg.MaxFile/a.cfg.ChunkSize+1)*16 { // + GCM tags
-		return 413, fmt.Sprintf("file larger than the %d MB limit", a.cfg.MaxFile>>20)
-	}
-	// Unfinished uploads are sparse files, so their space is not yet taken on
-	// disk; count it as reserved or parallel uploads could overrun the floor.
-	if free := diskFree(a.cfg.DataDir); free >= 0 && free-a.ups.Reserved()-size < a.cfg.MinFree {
-		return 507, "not enough disk space on the server"
-	}
-	return 0, ""
+func (a *App) maxEncryptedSize() int64 {
+	plainChunk := a.cfg.ChunkSize - 16
+	maxChunks := max(int64(1), (a.cfg.MaxFile+plainChunk-1)/plainChunk)
+	return a.cfg.MaxFile + maxChunks*16
 }
 
 func (a *App) uploadInit(w http.ResponseWriter, r *http.Request) {
@@ -852,25 +941,29 @@ func (a *App) uploadInit(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, "bad size")
 		return
 	}
-	if code, msg := a.checkSpace(req.Size); code != 0 {
-		httpErr(w, code, msg)
+	if req.Size > a.maxEncryptedSize() {
+		httpErr(w, 413, fmt.Sprintf("file larger than the %d MB limit", a.cfg.MaxFile>>20))
 		return
 	}
 	s := sessOf(r)
-	u, err := a.ups.Create(s.ID, s.Name, req.Size, a.cfg.ChunkSize)
+	u, err := a.ups.Create(s.ID, s.Name, req.Size, a.cfg.ChunkSize, a.cfg.MinFree, func() int64 { return diskFree(a.cfg.DataDir) })
 	if errors.Is(err, errTooManyUploads) {
 		httpErr(w, 429, err.Error())
 		return
 	}
+	if errors.Is(err, errNoDiskSpace) {
+		httpErr(w, 507, err.Error())
+		return
+	}
 	if err != nil {
-		httpErr(w, 500, err.Error())
+		serverErr(w, "create upload", err)
 		return
 	}
 	writeJSON(w, 201, map[string]any{"id": u.ID, "chunkSize": u.Chunk, "chunks": u.Chunks})
 }
 
 func (a *App) uploadStatus(w http.ResponseWriter, r *http.Request) {
-	u := a.ups.Get(r.PathValue("id"))
+	u := a.ups.GetForSession(r.PathValue("id"), sessOf(r).ID)
 	if u == nil {
 		httpErr(w, 404, "upload not found")
 		return
@@ -879,7 +972,7 @@ func (a *App) uploadStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) uploadChunk(w http.ResponseWriter, r *http.Request) {
-	u := a.ups.Get(r.PathValue("id"))
+	u := a.ups.GetForSession(r.PathValue("id"), sessOf(r).ID)
 	if u == nil {
 		httpErr(w, 404, "upload not found")
 		return
@@ -894,16 +987,20 @@ func (a *App) uploadChunk(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, fmt.Sprintf("chunk %d must be %d bytes", idx, want))
 		return
 	}
-	n, err := io.Copy(io.NewOffsetWriter(u.f, int64(idx)*u.Chunk), http.MaxBytesReader(w, r.Body, want))
+	n, err := u.WriteChunk(idx, http.MaxBytesReader(w, r.Body, want), want)
+	if errors.Is(err, errUploadClosed) {
+		httpErr(w, 404, "upload not found")
+		return
+	}
 	if err != nil {
-		httpErr(w, 400, "chunk write failed: "+err.Error())
+		slog.Warn("chunk write failed", "id", u.ID, "idx", idx, "err", err)
+		httpErr(w, 400, "chunk write failed")
 		return
 	}
 	if n != want {
 		httpErr(w, 400, fmt.Sprintf("chunk %d short: %d of %d bytes", idx, n, want))
 		return
 	}
-	u.mark(idx)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -927,7 +1024,7 @@ func (a *App) uploadFinish(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	u, missing, found := a.ups.Take(r.PathValue("id"))
+	u, missing, found := a.ups.Take(r.PathValue("id"), sessOf(r).ID)
 	if !found {
 		httpErr(w, 404, "upload not found")
 		return
@@ -940,14 +1037,14 @@ func (a *App) uploadFinish(w http.ResponseWriter, r *http.Request) {
 	u.f.Close()
 	if err != nil {
 		os.Remove(u.path)
-		httpErr(w, 500, err.Error())
+		serverErr(w, "sync upload", err)
 		return
 	}
 	key := randHex(16)
 	dst := filepath.Join(a.filesDir, key)
 	if err := os.Rename(u.path, dst); err != nil {
 		os.Remove(u.path)
-		httpErr(w, 500, err.Error())
+		serverErr(w, "rename upload", err)
 		return
 	}
 	if thumb != nil {
@@ -960,7 +1057,7 @@ func (a *App) uploadFinish(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		os.Remove(dst)
 		os.Remove(dst + ".thumb")
-		httpErr(w, 500, err.Error())
+		serverErr(w, "store file message", err)
 		return
 	}
 	slog.Info("file stored", "bytes", u.Size, "device", u.Device)
@@ -970,7 +1067,7 @@ func (a *App) uploadFinish(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) uploadAbort(w http.ResponseWriter, r *http.Request) {
-	if !a.ups.Abort(r.PathValue("id")) {
+	if !a.ups.Abort(r.PathValue("id"), sessOf(r).ID) {
 		httpErr(w, 404, "upload not found")
 		return
 	}
@@ -1038,7 +1135,7 @@ var staticTypes = map[string]string{
 }
 
 const pageCSP = "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; " +
-	"style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; manifest-src 'self'; " +
+	"style-src 'self'; script-src 'self'; connect-src 'self'; manifest-src 'self'; " +
 	"worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
 func (a *App) loadStatic() error {
@@ -1144,9 +1241,18 @@ func (a *App) janitor(ctx context.Context) {
 
 func (a *App) sweep() {
 	now := nowMs()
+	var expired []int64
 	for _, m := range a.store.Snapshot() {
 		if exp := a.expiresAt(m); exp > 0 && exp <= now {
-			if old, ok, err := a.store.Delete(m.ID); ok && err == nil {
+			expired = append(expired, m.ID)
+		}
+	}
+	if len(expired) > 0 {
+		removed, err := a.store.DeleteMany(expired)
+		if err != nil {
+			slog.Warn("sweep delete failed", "err", err)
+		} else {
+			for _, old := range removed {
 				a.removeBlob(old)
 				a.hub.Publish("del", map[string]int64{"id": old.ID})
 				slog.Info("expired", "id", old.ID, "kind", old.Kind)

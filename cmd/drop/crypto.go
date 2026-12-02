@@ -21,15 +21,24 @@ import (
 	"fmt"
 )
 
+const (
+	minIter = 100_000
+	maxIter = 10_000_000
+)
+
 func deriveKeys(password, saltB64 string, iter int) (auth, kek []byte, err error) {
+	if iter < minIter || iter > maxIter {
+		return nil, nil, fmt.Errorf("服务器返回的加密参数异常 (iter=%d)", iter)
+	}
 	salt, err := base64.StdEncoding.DecodeString(saltB64)
-	if err != nil {
-		return nil, nil, err
+	if err != nil || len(salt) != 16 {
+		return nil, nil, errors.New("服务器返回的 salt 异常")
 	}
 	master, err := pbkdf2.Key(sha256.New, password, salt, iter, 32)
 	if err != nil {
 		return nil, nil, err
 	}
+	defer clear(master)
 	if auth, err = hkdf.Key(sha256.New, master, nil, "drop-auth", 32); err != nil {
 		return nil, nil, err
 	}

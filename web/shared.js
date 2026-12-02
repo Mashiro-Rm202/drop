@@ -17,6 +17,8 @@ const DropCrypto = (() => {
   const te = new TextEncoder();
   const td = new TextDecoder();
   const ITER = 600000;
+  const MIN_ITER = 100000;
+  const MAX_ITER = 10000000;
 
   const b64e = u8 => {
     let s = '';
@@ -28,15 +30,24 @@ const DropCrypto = (() => {
   // deriveKeys returns the login key (base64, for the server) and the
   // key-encryption key (non-extractable, never sent anywhere).
   async function deriveKeys(password, saltB64, iter) {
+    if (!Number.isInteger(iter) || iter < MIN_ITER || iter > MAX_ITER) {
+      throw new Error('服务器返回的加密参数异常');
+    }
+    const salt = b64d(saltB64);
+    if (salt.length !== 16) throw new Error('服务器返回的 salt 异常');
     const base = await crypto.subtle.importKey('raw', te.encode(password), 'PBKDF2', false, ['deriveBits']);
-    const master = await crypto.subtle.deriveBits(
-      { name: 'PBKDF2', hash: 'SHA-256', salt: b64d(saltB64), iterations: iter }, base, 256);
-    const hk = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveBits']);
-    const sub = info => crypto.subtle.deriveBits(
-      { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: te.encode(info) }, hk, 256);
-    const auth = b64e(new Uint8Array(await sub('drop-auth')));
-    const kek = await crypto.subtle.importKey('raw', await sub('drop-enc'), 'AES-GCM', false, ['encrypt', 'decrypt']);
-    return { auth, kek };
+    const master = new Uint8Array(await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, base, 256));
+    try {
+      const hk = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveBits']);
+      const sub = info => crypto.subtle.deriveBits(
+        { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: te.encode(info) }, hk, 256);
+      const auth = b64e(new Uint8Array(await sub('drop-auth')));
+      const kek = await crypto.subtle.importKey('raw', await sub('drop-enc'), 'AES-GCM', false, ['encrypt', 'decrypt']);
+      return { auth, kek };
+    } finally {
+      master.fill(0);
+    }
   }
 
   // unwrapKey turns the wrapped data key into a non-extractable CryptoKey.
@@ -158,8 +169,24 @@ const DropCrypto = (() => {
     return s && s !== '.' && s !== '..' ? s : 'file';
   }
 
+  function validateMeta(meta, cipherSize) {
+    if (!meta || typeof meta !== 'object') return false;
+    const { size, chunk, n, nonce } = meta;
+    if (!Number.isSafeInteger(size) || size < 0) return false;
+    if (!Number.isSafeInteger(chunk) || chunk <= 0 || chunk > (256 << 20)) return false;
+    if (!Number.isSafeInteger(n) || n < 1) return false;
+    if (n !== Math.max(1, Math.ceil(size / chunk))) return false;
+    if (typeof cipherSize === 'number' && cipherSize !== size + 16 * n) return false;
+    try {
+      if (b64d(nonce).length !== 12) return false;
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
   return {
-    ITER, b64e, b64d, deriveKeys, unwrapKey, rewrap, seal, open, sealText, openText, encChunk, decChunk,
-    saveKey, loadKey, clearKey, stashShare, takeShares, INLINE, cleanName,
+    ITER, MIN_ITER, MAX_ITER, b64e, b64d, deriveKeys, unwrapKey, rewrap, seal, open, sealText, openText, encChunk, decChunk,
+    saveKey, loadKey, clearKey, stashShare, takeShares, INLINE, cleanName, validateMeta,
   };
 })();

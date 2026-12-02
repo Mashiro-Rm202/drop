@@ -37,7 +37,8 @@ type Store struct {
 	mu     sync.Mutex
 	path   string
 	nextID int64
-	msgs   []*Message // ascending by ID
+	msgs   []*Message          // ascending by ID
+	byKey  map[string]*Message // file blob key -> message
 }
 
 type storeFile struct {
@@ -46,7 +47,7 @@ type storeFile struct {
 }
 
 func OpenStore(path string) (*Store, error) {
-	s := &Store{path: path, nextID: 1}
+	s := &Store{path: path, nextID: 1, byKey: map[string]*Message{}}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
@@ -66,6 +67,9 @@ func OpenStore(path string) (*Store, error) {
 	}
 	for _, m := range s.msgs {
 		m.Expires = 0
+		if m.File != nil && m.File.Key != "" {
+			s.byKey[m.File.Key] = m
+		}
 	}
 	return s, nil
 }
@@ -84,11 +88,15 @@ func (s *Store) Add(m Message) (Message, error) {
 	m.ID = s.nextID
 	m.Expires = 0
 	s.nextID++
-	s.msgs = append(s.msgs, &m)
+	pm := &m
+	s.msgs = append(s.msgs, pm)
 	if err := s.saveLocked(); err != nil {
 		s.msgs = s.msgs[:len(s.msgs)-1]
 		s.nextID--
 		return Message{}, err
+	}
+	if pm.File != nil && pm.File.Key != "" {
+		s.byKey[pm.File.Key] = pm
 	}
 	return m, nil
 }
@@ -148,10 +156,8 @@ func (s *Store) Get(id int64) (Message, bool) {
 func (s *Store) FindKey(key string) (Message, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := len(s.msgs) - 1; i >= 0; i-- {
-		if f := s.msgs[i].File; f != nil && f.Key == key {
-			return *s.msgs[i], true
-		}
+	if m, ok := s.byKey[key]; ok {
+		return *m, true
 	}
 	return Message{}, false
 }
@@ -180,20 +186,47 @@ func (s *Store) Delete(id int64) (Message, bool, error) {
 		s.msgs = append(s.msgs[:i], append([]*Message{m}, s.msgs[i:]...)...)
 		return Message{}, false, err
 	}
+	if m.File != nil {
+		delete(s.byKey, m.File.Key)
+	}
 	return *m, true, nil
 }
 
-// Wipe removes every message (used when the encryption passphrase is reset).
-func (s *Store) Wipe() ([]Message, error) {
+// DeleteMany removes all messages with the given IDs in a single atomic save.
+func (s *Store) DeleteMany(ids []int64) ([]Message, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	drop := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		drop[id] = true
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	old := s.msgs
-	s.msgs = nil
+	kept := make([]*Message, 0, len(old))
+	var removed []Message
+	for _, m := range old {
+		if drop[m.ID] {
+			removed = append(removed, *m)
+		} else {
+			kept = append(kept, m)
+		}
+	}
+	if len(removed) == 0 {
+		return nil, nil
+	}
+	s.msgs = kept
 	if err := s.saveLocked(); err != nil {
 		s.msgs = old
 		return nil, err
 	}
-	return copyOut(old), nil
+	for _, m := range removed {
+		if m.File != nil {
+			delete(s.byKey, m.File.Key)
+		}
+	}
+	return removed, nil
 }
 
 func (s *Store) SetPinned(id int64, pinned bool) (Message, bool, error) {
@@ -215,11 +248,9 @@ func (s *Store) SetPinned(id int64, pinned bool) (Message, bool, error) {
 func (s *Store) Keys() map[string]bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	keys := make(map[string]bool)
-	for _, m := range s.msgs {
-		if m.File != nil {
-			keys[m.File.Key] = true
-		}
+	keys := make(map[string]bool, len(s.byKey))
+	for k := range s.byKey {
+		keys[k] = true
 	}
 	return keys
 }

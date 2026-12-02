@@ -46,6 +46,17 @@ type Account struct {
 }
 
 func (a *App) readAccount() (*Account, error) {
+	a.accMu.RLock()
+	cached := a.account
+	a.accMu.RUnlock()
+	if cached != nil {
+		cp := *cached
+		return &cp, nil
+	}
+	return a.reloadAccount()
+}
+
+func (a *App) reloadAccount() (*Account, error) {
 	b, err := os.ReadFile(a.accountPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -57,12 +68,26 @@ func (a *App) readAccount() (*Account, error) {
 	if err := json.Unmarshal(b, &acc); err != nil {
 		return nil, fmt.Errorf("parse account: %w", err)
 	}
+	a.accMu.Lock()
+	cp := acc
+	a.account = &cp
+	a.accMu.Unlock()
 	return &acc, nil
 }
 
 func (a *App) writeAccount(acc *Account) error {
-	b, _ := json.Marshal(acc)
-	return writeFileAtomic(a.accountPath, b)
+	b, err := json.Marshal(acc)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(a.accountPath, b); err != nil {
+		return err
+	}
+	a.accMu.Lock()
+	cp := *acc
+	a.account = &cp
+	a.accMu.Unlock()
+	return nil
 }
 
 // authOK checks a base64 auth key against the stored hash in constant time.
@@ -94,6 +119,7 @@ func deriveKeys(password string, salt []byte, iter int) (auth, kek []byte, err e
 	if err != nil {
 		return nil, nil, err
 	}
+	defer clear(master)
 	if auth, err = hkdf.Key(sha256.New, master, nil, "drop-auth", 32); err != nil {
 		return nil, nil, err
 	}
@@ -130,7 +156,7 @@ func initAccount(cfg *Config, reset bool) error {
 		return errors.New("account already exists; use -reset (deletes ALL messages and files) with the server stopped")
 	}
 	if reset {
-		for _, p := range []string{"messages.json", "sessions.json", "account.json"} {
+		for _, p := range []string{"messages.json", "sessions.json", "account.json", "secret.key"} {
 			if err := os.Remove(filepath.Join(cfg.DataDir, p)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
@@ -140,7 +166,7 @@ func initAccount(cfg *Config, reset bool) error {
 				return err
 			}
 		}
-		fmt.Fprintln(os.Stderr, "reset: all messages, files and sessions deleted")
+		fmt.Fprintln(os.Stderr, "reset: all messages, files, sessions and signing keys deleted")
 	}
 
 	pwBytes := make([]byte, 18)
