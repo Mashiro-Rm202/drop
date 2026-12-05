@@ -75,6 +75,13 @@ async function fileInfo(id, key) {
 
 const plain = (status, text) => new Response(text, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
 
+function contentDisposition(inline, rawName) {
+  const name = C.cleanName(rawName);
+  const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\;]/g, '_') || 'file';
+  const rfc5987 = encodeURIComponent(name).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  return `${inline ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${rfc5987}`;
+}
+
 async function serveDecrypted(req, id, download) {
   let rec;
   try { rec = await C.loadKey(); } catch { rec = null; }
@@ -108,7 +115,7 @@ async function serveDecrypted(req, id, download) {
   const inline = !download && C.INLINE.has(meta.mime);
   const headers = new Headers({
     'Content-Type': inline ? (meta.mime === 'text/plain' ? 'text/plain; charset=utf-8' : meta.mime) : 'application/octet-stream',
-    'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(C.cleanName(meta.name))}`,
+    'Content-Disposition': contentDisposition(inline, meta.name),
     'Content-Length': String(size === 0 ? 0 : end - start + 1),
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'no-store',

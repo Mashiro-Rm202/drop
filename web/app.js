@@ -773,7 +773,7 @@ async function openLightbox(m) {
   const dlBtn = $('#lbDownload');
   openBtn.href = decURL(m);
   dlBtn.href = decURL(m, true);
-  dlBtn.download = name;
+  dlBtn.removeAttribute('download');
   openBtn.onclick = e => onFileClick(e, m);
   dlBtn.onclick = e => onFileClick(e, m);
 
@@ -846,7 +846,10 @@ function fileBubble(m) {
     return [h('div', { class: 'bubble' }, h('audio', { src: decURL(m), controls: true, preload: 'none' })), caption];
   }
   const ext = extOf(name);
-  return h('a', { class: 'bubble file', href: decURL(m, true), download: name, onclick: e => onFileClick(e, m) },
+  // Omit the HTML `download` attribute on /dec/ links: Chromium/Edge bypass
+  // the Service Worker for `<a download>`, hitting the server with 404.
+  // The SW returns `Content-Disposition: attachment` so navigation downloads in place.
+  return h('a', { class: 'bubble file', href: decURL(m, true), onclick: e => onFileClick(e, m) },
     h('div', { class: `ext ${extClass(ext)}`, text: ext.slice(0, 5) }),
     h('div', { class: 'finfo' }, h('div', { class: 'fname', text: name }), h('div', { class: 'fsize', text: fmtSize(f.size) })));
 }
@@ -899,7 +902,7 @@ function msgNode(m) {
   if (m.kind === 'text') {
     if (!m.bad) actions.append(actBtn('复制', () => copyText(m.plain)));
   } else if (!m.bad && m.meta) {
-    actions.append(h('a', { class: 'act', href: decURL(m, true), download: C.cleanName(m.meta.name), text: '下载', onclick: e => onFileClick(e, m) }));
+    actions.append(h('a', { class: 'act', href: decURL(m, true), text: '下载', onclick: e => onFileClick(e, m) }));
   }
   const ttl = m.kind === 'file' ? S.cfg.fileTTLDays : S.cfg.textTTLDays;
   if (ttl > 0 || m.pinned) actions.append(actBtn(m.pinned ? '取消保留' : '永久保留', () => setPinned(m, !m.pinned)));
