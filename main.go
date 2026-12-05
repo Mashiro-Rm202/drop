@@ -27,6 +27,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -157,6 +158,7 @@ func loadConfig() (*Config, error) {
 
 type staticFile struct {
 	data  []byte
+	hash  string
 	etag  string
 	ctype string
 }
@@ -176,6 +178,7 @@ type App struct {
 	account     *Account
 	icons       map[string][]byte
 	static      map[string]staticFile
+	buildHash   string
 }
 
 func main() {
@@ -629,7 +632,7 @@ func (a *App) logout(w http.ResponseWriter, r *http.Request) {
 func (a *App) me(w http.ResponseWriter, r *http.Request) {
 	s := sessOf(r)
 	writeJSON(w, 200, map[string]any{
-		"sid": s.ID, "device": s.Name, "kind": s.Kind, "version": version,
+		"sid": s.ID, "device": s.Name, "kind": s.Kind, "version": version, "build": a.buildHash,
 		"chunkSize": a.cfg.ChunkSize, "maxFile": a.cfg.MaxFile,
 		"fileTTLDays": int(a.cfg.FileTTL.Hours() / 24), "textTTLDays": int(a.cfg.TextTTL.Hours() / 24),
 	})
@@ -895,7 +898,7 @@ func (a *App) events(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-cache, no-transform")
 	h.Set("X-Accel-Buffering", "no")
 	w.WriteHeader(200)
-	io.WriteString(w, "retry: 3000\n: hello\n\n")
+	fmt.Fprintf(w, "retry: 3000\n: hello\nevent: ver\ndata: {\"build\":%q,\"version\":%q}\n\n", a.buildHash, version)
 	fl.Flush()
 	ch := a.hub.Subscribe(sessOf(r).ID)
 	defer a.hub.Unsubscribe(ch)
@@ -1141,13 +1144,18 @@ const pageCSP = "default-src 'self'; img-src 'self' blob: data:; media-src 'self
 	"style-src 'self'; script-src 'self'; connect-src 'self'; manifest-src 'self'; " +
 	"worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
+func shortHash(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:6])
+}
+
 func (a *App) loadStatic() error {
-	a.static = map[string]staticFile{}
+	raw := map[string][]byte{}
 	sub, err := fs.Sub(webRoot, "web")
 	if err != nil {
 		return err
 	}
-	return fs.WalkDir(sub, ".", func(p string, d fs.DirEntry, err error) error {
+	err = fs.WalkDir(sub, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}
@@ -1155,14 +1163,73 @@ func (a *App) loadStatic() error {
 		if err != nil {
 			return err
 		}
+		raw[p] = b
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	// Compute content hashes for referenced assets and rewrite entry points so
+	// browsers and Cloudflare always load matching versions without stale cache.
+	assetHash := map[string]string{}
+	for _, name := range []string{"app.css", "shared.js", "app.js"} {
+		if b, ok := raw[name]; ok {
+			assetHash[name] = shortHash(b)
+		}
+	}
+	if b, ok := raw["sw.js"]; ok && assetHash["shared.js"] != "" {
+		raw["sw.js"] = []byte(strings.ReplaceAll(string(b), "importScripts('/shared.js')", "importScripts('/shared.js?v="+assetHash["shared.js"]+"')"))
+	}
+	if b, ok := raw["index.html"]; ok {
+		html := string(b)
+		if h := assetHash["app.css"]; h != "" {
+			html = strings.ReplaceAll(html, `href="/app.css"`, `href="/app.css?v=`+h+`"`)
+		}
+		if h := assetHash["shared.js"]; h != "" {
+			html = strings.ReplaceAll(html, `src="/shared.js"`, `src="/shared.js?v=`+h+`"`)
+		}
+		if h := assetHash["app.js"]; h != "" {
+			html = strings.ReplaceAll(html, `src="/app.js"`, `src="/app.js?v=`+h+`"`)
+		}
+		raw["index.html"] = []byte(html)
+	}
+
+	// Build a deterministic aggregate hash across version + all web assets.
+	paths := make([]string, 0, len(raw))
+	for p := range raw {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	bh := sha256.New()
+	bh.Write([]byte(version))
+	for _, p := range paths {
+		bh.Write([]byte{0})
+		bh.Write([]byte(p))
+		bh.Write([]byte{0})
+		bh.Write(raw[p])
+	}
+	a.buildHash = hex.EncodeToString(bh.Sum(nil)[:6])
+
+	if b, ok := raw["index.html"]; ok {
+		raw["index.html"] = []byte(strings.Replace(string(b), `<meta name="drop-build" content="">`, `<meta name="drop-build" content="`+a.buildHash+`">`, 1))
+	}
+
+	a.static = map[string]staticFile{}
+	for p, b := range raw {
 		sum := sha256.Sum256(b)
 		ct := staticTypes[path.Ext(p)]
 		if ct == "" {
 			ct = "application/octet-stream"
 		}
-		a.static[p] = staticFile{data: b, etag: `"` + hex.EncodeToString(sum[:8]) + `"`, ctype: ct}
-		return nil
-	})
+		a.static[p] = staticFile{
+			data:  b,
+			hash:  hex.EncodeToString(sum[:6]),
+			etag:  `"` + hex.EncodeToString(sum[:8]) + `"`,
+			ctype: ct,
+		}
+	}
+	return nil
 }
 
 func (a *App) serveStatic(w http.ResponseWriter, r *http.Request) {
@@ -1177,7 +1244,11 @@ func (a *App) serveStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	h := w.Header()
 	h.Set("Content-Type", f.ctype)
-	h.Set("Cache-Control", "no-cache")
+	if p != "index.html" && p != "sw.js" && r.URL.Query().Get("v") == f.hash {
+		h.Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		h.Set("Cache-Control", "no-cache")
+	}
 	h.Set("ETag", f.etag)
 	if strings.HasSuffix(p, ".html") {
 		h.Set("Content-Security-Policy", pageCSP)

@@ -241,6 +241,22 @@ header {
 .hdr-btn:hover, .hdr-btn.active { background: var(--accent-soft); color: var(--accent); }
 .hdr-settings { display: inline-flex; align-items: center; gap: 5px; font-size: 14px; font-weight: 500; }
 
+/* ---------- update bar ---------- */
+.update-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  font-size: 13.5px;
+  z-index: 4;
+}
+.update-bar span { flex: 1; min-width: 160px; font-weight: 500; }
+.update-btns { display: flex; gap: 6px; margin-left: auto; }
+
 /* ---------- search & filter bar ---------- */
 .filter-bar {
   display: flex;

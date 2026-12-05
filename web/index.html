@@ -7,6 +7,7 @@
 <meta name="theme-color" content="#0e1116" media="(prefers-color-scheme: dark)">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="robots" content="noindex, nofollow">
+<meta name="drop-build" content="">
 <title>Drop</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -57,6 +58,14 @@
       </button>
     </div>
   </header>
+
+  <div id="updateBar" class="update-bar" role="status" hidden>
+    <span>发现新版本，刷新即可生效</span>
+    <div class="update-btns">
+      <button id="updateLater" class="small-btn" type="button">稍后</button>
+      <button id="updateNow" class="small-btn send-sm" type="button">立即刷新</button>
+    </div>
+  </div>
 
   <div id="filterBar" class="filter-bar" hidden>
     <div class="search-box">

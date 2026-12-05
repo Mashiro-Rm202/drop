@@ -53,6 +53,9 @@ const S = {
   filterType: 'all',
   searchQuery: '',
   lbUrl: null,         // fallback blob URL opened in lightbox
+  pageBuild: $('meta[name="drop-build"]')?.content || '',
+  pendingBuild: null,
+  swReg: null,
 };
 
 // ---------- theme ----------
@@ -236,7 +239,9 @@ function clearSessionState() {
   autosize();
   syncSendState();
   $('#shareBar').hidden = true;
+  $('#updateBar').hidden = true;
   $('#filterBar').hidden = true;
+  S.pendingBuild = null;
   $('#searchToggle').classList.remove('active');
   $('#searchInput').value = '';
   $('#searchClear').hidden = true;
@@ -355,6 +360,7 @@ async function enterApp() {
   scrollToBottom();
   startEvents();
   registerSW();
+  if (S.cfg) onServerBuild(S.cfg.build);
   const failed = location.search.includes('share_failed');
   await processShares();
   if (failed) toast('分享的内容没有收到，请再分享一次', 4000);
@@ -963,6 +969,9 @@ function startEvents() {
       }, 3000);
     }
   };
+  es.addEventListener('ver', e => {
+    try { onServerBuild(JSON.parse(e.data).build); } catch { /* ignore */ }
+  });
   es.addEventListener('msg', async e => addMsg(await prepare(JSON.parse(e.data))));
   es.addEventListener('upd', async e => updateMsg(await prepare(JSON.parse(e.data))));
   es.addEventListener('del', e => removeMsg(JSON.parse(e.data).id));
@@ -1369,9 +1378,58 @@ async function processShares() {
   $('#shareDrop').onclick = () => { $('#shareBar').hidden = true; toast('已丢弃'); };
 }
 
+const RELOAD_GUARD_KEY = 'drop.autoReloadedBuild';
+
+function isPageIdle() {
+  if (S.uploading || S.queue.length > 0 || $('#pending').children.length > 0) return false;
+  if ($('#input').value.trim()) return false;
+  if ($('#settings').open || $('#lightbox').open) return false;
+  if (!$('#shareBar').hidden) return false;
+  if ($$('#msgs video, #msgs audio').some(el => !el.paused && !el.ended)) return false;
+  return true;
+}
+
+function updateServiceWorker() {
+  if (!('serviceWorker' in navigator)) return Promise.resolve();
+  const p = S.swReg
+    ? S.swReg.update()
+    : navigator.serviceWorker.getRegistration().then(r => (r ? r.update() : undefined));
+  return Promise.resolve(p).catch(() => {});
+}
+
+function showUpdateBar() {
+  if ($('#app').hidden) return;
+  $('#updateBar').hidden = false;
+}
+
+function onServerBuild(build) {
+  if (!build) return;
+  if (!S.pageBuild) { S.pageBuild = build; return; }
+  if (build === S.pageBuild || S.pendingBuild === build) return;
+  S.pendingBuild = build;
+  const swUp = updateServiceWorker();
+  let alreadyReloaded = false;
+  try { alreadyReloaded = sessionStorage.getItem(RELOAD_GUARD_KEY) === build; } catch { /* ignore */ }
+  if (!alreadyReloaded && !$('#app').hidden && isPageIdle()) {
+    try { sessionStorage.setItem(RELOAD_GUARD_KEY, build); } catch { /* ignore */ }
+    Promise.race([swUp, sleep(1500)]).then(() => {
+      if (isPageIdle()) location.reload();
+      else showUpdateBar();
+    });
+    return;
+  }
+  showUpdateBar();
+}
+
+$('#updateNow').addEventListener('click', () => {
+  $('#updateNow').disabled = true;
+  Promise.race([updateServiceWorker(), sleep(1500)]).then(() => location.reload());
+});
+$('#updateLater').addEventListener('click', () => { $('#updateBar').hidden = true; });
+
 function registerSW() {
   if (!('serviceWorker' in navigator)) return;
-  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  navigator.serviceWorker.register('/sw.js').then(reg => { S.swReg = reg; }).catch(() => {});
 }
 // Once the service worker takes control, files can stream (video etc.).
 if ('serviceWorker' in navigator) {

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -408,5 +411,129 @@ func TestHTTPFlowAndSecurityHeaders(t *testing.T) {
 	a.sweep()
 	if _, ok := a.store.Get(msg.ID); ok {
 		t.Fatal("expected expired message to be swept")
+	}
+}
+
+func TestStaticHashingAndVersionEvent(t *testing.T) {
+	a, authB64 := newTestApp(t)
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+
+	if a.buildHash == "" {
+		t.Fatal("expected non-empty buildHash")
+	}
+
+	// index.html must carry ?v=<hash> for css/js assets, drop-build meta, and no-cache.
+	resp, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("index Cache-Control = %q, want no-cache", cc)
+	}
+	indexHTML := string(indexBytes)
+	for _, want := range []string{
+		`href="/app.css?v=` + a.static["app.css"].hash + `"`,
+		`src="/shared.js?v=` + a.static["shared.js"].hash + `"`,
+		`src="/app.js?v=` + a.static["app.js"].hash + `"`,
+		`<meta name="drop-build" content="` + a.buildHash + `">`,
+	} {
+		if !strings.Contains(indexHTML, want) {
+			t.Errorf("index.html missing %s", want)
+		}
+	}
+
+	// sw.js must rewrite importScripts('/shared.js') with ?v=<hash> and stay no-cache.
+	resp, err = http.Get(srv.URL + "/sw.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	swBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("sw.js Cache-Control = %q, want no-cache", cc)
+	}
+	wantImport := "importScripts('/shared.js?v=" + a.static["shared.js"].hash + "')"
+	if !strings.Contains(string(swBytes), wantImport) {
+		t.Errorf("sw.js missing %s", wantImport)
+	}
+
+	// Versioned asset with matching ?v= gets immutable caching; unversioned or wrong ?v= stays no-cache.
+	resp, err = http.Get(srv.URL + "/app.js?v=" + a.static["app.js"].hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("versioned app.js Cache-Control = %q, want immutable", cc)
+	}
+	resp, err = http.Get(srv.URL + "/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("unversioned app.js Cache-Control = %q, want no-cache", cc)
+	}
+	resp, err = http.Get(srv.URL + "/sw.js?v=" + a.static["sw.js"].hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("sw.js with ?v= Cache-Control = %q, want no-cache", cc)
+	}
+
+	// Login and verify /api/me and /api/events expose buildHash.
+	loginBody, _ := json.Marshal(map[string]string{"auth": authB64, "client": "web", "device": "browser"})
+	resp, err = http.Post(srv.URL+"/api/login", "application/json", bytes.NewReader(loginBody))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("login failed: %v", err)
+	}
+	cookies := resp.Cookies()
+	resp.Body.Close()
+
+	req, _ := http.NewRequest("GET", srv.URL+"/api/me", nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("/api/me failed: %v", err)
+	}
+	var me map[string]any
+	json.NewDecoder(resp.Body).Decode(&me)
+	resp.Body.Close()
+	if me["build"] != a.buildHash {
+		t.Fatalf("/api/me build = %v, want %q", me["build"], a.buildHash)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, _ = http.NewRequestWithContext(ctx, "GET", srv.URL+"/api/events", nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("/api/events failed: %v", err)
+	}
+	defer resp.Body.Close()
+	sc := bufio.NewScanner(resp.Body)
+	var gotVerEvent, gotBuildData bool
+	for i := 0; i < 6 && sc.Scan(); i++ {
+		line := sc.Text()
+		if line == "event: ver" {
+			gotVerEvent = true
+		}
+		if strings.HasPrefix(line, "data: ") && strings.Contains(line, a.buildHash) {
+			gotBuildData = true
+			break
+		}
+	}
+	if !gotVerEvent || !gotBuildData {
+		t.Fatalf("expected initial SSE ver event with buildHash %q, gotVerEvent=%v gotBuildData=%v", a.buildHash, gotVerEvent, gotBuildData)
 	}
 }
