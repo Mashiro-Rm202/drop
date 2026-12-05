@@ -160,7 +160,10 @@ function uaSummary(ua = '') {
 
 let toastTimer;
 function toast(text, ms = 1800) {
-  const t = $('#toast');
+  const lbOpen = $('#lightbox')?.open;
+  const t = lbOpen ? $('#lbToast') : $('#toast');
+  const other = lbOpen ? $('#toast') : $('#lbToast');
+  if (other) other.classList.remove('show');
   t.textContent = text;
   t.classList.add('show');
   clearTimeout(toastTimer);
@@ -209,6 +212,7 @@ function closeLightbox() {
   const dlg = $('#lightbox');
   if (dlg.open) dlg.close();
   $('#lbImg').removeAttribute('src');
+  $('#lbToast').classList.remove('show');
   if (S.lbUrl) { URL.revokeObjectURL(S.lbUrl); S.lbUrl = null; }
 }
 
@@ -777,11 +781,13 @@ async function openLightbox(m) {
   $('#lbMeta').textContent = `${fmtSize(m.meta.size)}${m.meta.w && m.meta.h ? ` · ${m.meta.w}×${m.meta.h}` : ''}`;
   const openBtn = $('#lbOpen');
   const dlBtn = $('#lbDownload');
+  const copyBtn = $('#lbCopy');
   openBtn.href = decURL(m);
   dlBtn.href = decURL(m, true);
   dlBtn.removeAttribute('download');
   openBtn.onclick = e => onFileClick(e, m);
   dlBtn.onclick = e => onFileClick(e, m);
+  copyBtn.onclick = () => copyImage(m);
 
   // Show cached thumbnail immediately while full resolution decrypts.
   const thumbUrl = S.thumbs.get(m.file.key);
@@ -817,6 +823,7 @@ $('#lbClose').addEventListener('click', closeLightbox);
 $('#lbStage').addEventListener('click', e => { if (e.target === $('#lbStage')) closeLightbox(); });
 $('#lightbox').addEventListener('close', () => {
   $('#lbImg').removeAttribute('src');
+  $('#lbToast').classList.remove('show');
   if (S.lbUrl) { URL.revokeObjectURL(S.lbUrl); S.lbUrl = null; }
 });
 
@@ -877,12 +884,90 @@ function confirmBtn(label, onConfirm, cls = 'act danger', armedLabel = `确认${
   return b;
 }
 
+function isImageMsg(m) {
+  if (!m || m.kind !== 'file' || m.bad || !m.meta) return false;
+  const mime = (m.meta.mime || '').toLowerCase();
+  return !!(m.file && m.file.thumb) || (mime.startsWith('image/') && C.INLINE.has(mime));
+}
+
+async function fetchDecryptedBlob(m) {
+  if (swActive()) {
+    try {
+      const r = await fetch(decURL(m), { credentials: 'same-origin' });
+      if (r.ok) return await r.blob();
+    } catch { /* fall back to direct decryption */ }
+  }
+  return await decryptBlob(m);
+}
+
+async function imageToPngBlob(blob) {
+  if (blob.type === 'image/png') return blob;
+  let bmp = null;
+  let url = null;
+  try {
+    let src, w, hh;
+    if ('createImageBitmap' in window) {
+      bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+      src = bmp; w = bmp.width; hh = bmp.height;
+    } else {
+      url = URL.createObjectURL(blob);
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('图片解码失败'));
+        el.src = url;
+      });
+      src = img; w = img.naturalWidth; hh = img.naturalHeight;
+    }
+    const cv = document.createElement('canvas');
+    cv.width = w;
+    cv.height = hh;
+    const ctx = cv.getContext('2d');
+    ctx.drawImage(src, 0, 0);
+    const png = await new Promise(r => cv.toBlob(r, 'image/png'));
+    if (!png) throw new Error('图片转换失败');
+    return png;
+  } finally {
+    if (bmp) bmp.close();
+    if (url) URL.revokeObjectURL(url);
+  }
+}
+
+async function copyImage(m) {
+  if (!navigator.clipboard || typeof navigator.clipboard.write !== 'function' || typeof ClipboardItem === 'undefined') {
+    toast('当前浏览器不支持复制图片，请右键复制或下载', 3000);
+    return;
+  }
+  toast('正在复制图片…', 15000);
+  try {
+    const pngPromise = (async () => imageToPngBlob(await fetchDecryptedBlob(m)))();
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngPromise })]);
+    } catch {
+      const png = await pngPromise;
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+    }
+    toast('已复制图片');
+  } catch (e) {
+    toast('复制图片失败：' + (e && e.message ? e.message : '请右键复制或下载'), 3200);
+  }
+}
+
 function textBubble(m) {
   if (m.bad) return h('div', { class: 'bubble text bad', text: '（无法解密：可能是用另一个账号加密的）' });
   const text = m.plain || '';
   const lineCount = (text.match(/\n/g) || []).length + 1;
   const isLong = lineCount > 14 || text.length > 600;
-  const bubble = h('div', { class: 'bubble text' + (isLong ? ' clamp' : '') }, linkify(text));
+  const bubble = h('div', {
+    class: 'bubble text' + (isLong ? ' clamp' : ''),
+    title: '点击复制',
+    onclick: e => {
+      if (e.target.closest('a')) return;
+      const sel = window.getSelection && window.getSelection();
+      if (sel && sel.toString().length > 0) return;
+      copyText(text);
+    },
+  }, linkify(text));
   if (!isLong) return bubble;
   const toggle = h('button', {
     class: 'expand-btn',
@@ -908,6 +993,7 @@ function msgNode(m) {
   if (m.kind === 'text') {
     if (!m.bad) actions.append(actBtn('复制', () => copyText(m.plain)));
   } else if (!m.bad && m.meta) {
+    if (isImageMsg(m)) actions.append(actBtn('复制图片', () => copyImage(m)));
     actions.append(h('a', { class: 'act', href: decURL(m, true), text: '下载', onclick: e => onFileClick(e, m) }));
   }
   const ttl = m.kind === 'file' ? S.cfg.fileTTLDays : S.cfg.textTTLDays;

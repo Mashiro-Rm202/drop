@@ -228,6 +228,7 @@
       <span id="lbMeta" class="lb-meta"></span>
     </div>
     <div class="lb-actions">
+      <button id="lbCopy" class="lb-btn" type="button">复制</button>
       <a id="lbOpen" class="lb-btn" target="_blank" rel="noopener">原图</a>
       <a id="lbDownload" class="lb-btn">下载</a>
       <button id="lbClose" class="lb-btn" type="button" aria-label="关闭预览">关闭</button>
@@ -237,6 +238,7 @@
     <div id="lbLoading" class="lb-loading" hidden><i class="spinner" aria-hidden="true"></i>解密原图中…</div>
     <img id="lbImg" alt="">
   </div>
+  <div id="lbToast" class="toast" role="status" aria-live="polite"></div>
 </dialog>
 
 <div id="dropOverlay" class="drop-overlay" hidden>
